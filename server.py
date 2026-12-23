@@ -1,552 +1,549 @@
-﻿import os
-import sys
-import time
-import json
+"""INERTIA QUANT 4.0 - API server.
+
+Run:  uvicorn server:app --host 0.0.0.0 --port 8000
+Settings (all optional) are documented in .env.example.
+"""
+from __future__ import annotations
+
 import asyncio
-import numpy as np
+import hmac
+import json
+import logging
+import os
+import re
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal, Optional
+
+import httpx
 import pandas as pd
-import yfinance as yf
-from datetime import datetime
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, Header, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Dict, List
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-RAG_DIR = os.path.join(BASE_DIR, "rag_engine")
-DATA_DIR = os.path.join(BASE_DIR, "data")
-STATIC_DIR = os.path.join(BASE_DIR, "static")
-
-sys.path.append(RAG_DIR)
 try:
-    from qa_chain import ask_sec_filing
-    from sec_fetcher import fetch_latest_10k
-    from parser_chunker import index_filing_to_chroma
-    RAG_AVAILABLE = True
-except Exception:
-    RAG_AVAILABLE = False
+    from dotenv import load_dotenv
 
-app = FastAPI(title="Inertia Quant // Institutional Terminal")
+    load_dotenv()
+except ImportError:
+    pass
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+from engine import alerts, data, quant
+from engine.data import DataError, aligned_prices, clean_symbols
+from engine.store import store
+from rag_engine import qa_chain, sec_fetcher
+from rag_engine.parser_chunker import index_filing, load_index
 
-if os.path.exists(STATIC_DIR):
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+VERSION = "4.0.4"
+ROOT = Path(__file__).resolve().parent
+log = logging.getLogger("inertia")
 
-class AIQueryRequest(BaseModel):
-    ticker: str
-    question: str
-    top_k: int = 5
 
-class BacktestRequest(BaseModel):
-    weights: Dict[str, float]
-    benchmark: str = "SPY"
-    period: str = "3y"
-    initial_capital: float = 10000.0
-    rebalance_monthly: bool = True
-
-class OptimizeRequest(BaseModel):
-    tickers: List[str]
-    period: str = "2y"
-    risk_free_rate: float = 4.25
-    simulations: int = 4000
-
-class ScreenerRequest(BaseModel):
-    tickers: List[str]
-
-class PortfolioItem(BaseModel):
-    ticker: str
-    qty: float
-    avg_cost: float
-    currency: str = "USD"
-
-class PortfolioEvalRequest(BaseModel):
-    items: List[PortfolioItem]
-
-class BotSimRequest(BaseModel):
-    ticker: str = "NVDA"
-    period: str = "1y"
-    initial_cash: float = 10000.0
-    rsi_buy: float = 35.0
-    rsi_sell: float = 70.0
-
-# ==============================================================================
-# ULTRA-FAST BATCH MARKET ENGINE WITH 30-SEC MEMORY CACHE
-# ==============================================================================
-MARKET_CACHE = {"timestamp": 0, "data": None}
-
-def fetch_tr_global_markets(force_refresh: bool = False):
-    now = time.time()
-    if not force_refresh and MARKET_CACHE["data"] and (now - MARKET_CACHE["timestamp"] < 30):
-        return MARKET_CACHE["data"]
-
-    watchlist = [
-        ("USD/TRY", "TRY=X", "₺", "FX"),
-        ("EUR/TRY", "EURTRY=X", "₺", "FX"),
-        ("GBP/TRY", "GBPTRY=X", "₺", "FX"),
-        ("BIST 100", "XU100.IS", "", "INDEX"),
-        ("ONS ALTIN", "GC=F", "$", "COMMODITY"),
-        ("GÜMÜŞ (OZ)", "SI=F", "$", "COMMODITY"),
-        ("BRENT PETROL", "BZ=F", "$", "COMMODITY"),
-        ("S&P 500", "^GSPC", "", "INDEX"),
-        ("NASDAQ 100", "^NDX", "", "INDEX"),
-        ("BITCOIN", "BTC-USD", "$", "CRYPTO"),
-        ("ETHEREUM", "ETH-USD", "$", "CRYPTO"),
-        ("VIX KORKU", "^VIX", "", "VOL")
-    ]
-    symbols = [w[1] for w in watchlist]
-    raw_df = yf.download(symbols, period="5d", progress=False, threads=True)["Close"]
-
-    results = []
-    usd_try, usd_try_prev = 0.0, 0.0
-    ons_gold, ons_gold_prev = 0.0, 0.0
-    vix_val = 15.0
-
-    for name, sym, prefix, cat in watchlist:
+async def alert_loop():
+    while True:
+        await asyncio.sleep(300)
         try:
-            if sym not in raw_df.columns:
-                continue
-            series = raw_df[sym].dropna()
-            if len(series) >= 2:
-                last = float(series.iloc[-1])
-                prev = float(series.iloc[-2])
-                chg = ((last / prev) - 1) * 100
-                if sym == "TRY=X":
-                    usd_try, usd_try_prev = last, prev
-                elif sym == "GC=F":
-                    ons_gold, ons_gold_prev = last, prev
-                elif sym == "^VIX":
-                    vix_val = last
-
-                decimals = 4 if cat == "FX" else 2
-                results.append({
-                    "name": name,
-                    "symbol": sym,
-                    "prefix": prefix,
-                    "category": cat,
-                    "price": round(last, decimals),
-                    "change_pct": round(chg, 2)
-                })
+            await asyncio.to_thread(alerts.check)
         except Exception:
-            continue
+            log.exception("alert check failed")
 
-    if usd_try > 0 and ons_gold > 0:
-        gram_try = (ons_gold / 31.1034768) * usd_try
-        gram_prev = (ons_gold_prev / 31.1034768) * usd_try_prev
-        gram_chg = ((gram_try / gram_prev) - 1) * 100 if gram_prev > 0 else 0.0
-        results.insert(3, {
-            "name": "GRAM ALTIN",
-            "symbol": "GAUTRY",
-            "prefix": "₺",
-            "category": "COMMODITY",
-            "price": round(gram_try, 2),
-            "change_pct": round(gram_chg, 2)
-        })
 
-    regime = "DÜŞÜK VOLATİLİTE // RİSK İŞTAHI AÇIK" if vix_val < 18 else (
-        "ORTA VOLATİLİTE // DENGELİ" if vix_val < 26 else "YÜKSEK STRES // DEFANSİF MOD"
-    )
-    payload = {
-        "timestamp": datetime.utcnow().strftime("%H:%M:%S UTC"),
-        "usd_try": round(usd_try, 4) if usd_try > 0 else 34.50,
-        "vix": round(vix_val, 2),
-        "regime": regime,
-        "markets": results
-    }
-    MARKET_CACHE["timestamp"] = now
-    MARKET_CACHE["data"] = payload
-    return payload
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    task = asyncio.create_task(alert_loop())
+    yield
+    task.cancel()
 
-@app.get("/api/markets/tr-live")
-def get_tr_live_markets(refresh: bool = False):
-    return fetch_tr_global_markets(force_refresh=refresh)
+
+app = FastAPI(title="INERTIA QUANT", version=VERSION, lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1200)
+app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",")], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+
+# --------------------------------------------------------------------------- limits & errors
+_HITS: dict[str, deque] = defaultdict(deque)
+LIMITS = {"/api/sec-ai": 12, "/api/plan": 15, "/api/vault": 20, "/api/alerts": 30}
+
+
+# Railway reports the visitor in X-Real-IP. Other hosts: the last X-Forwarded-For hop, unless CLIENT_IP_HEADER names one.
+IP_HEADER = os.getenv("CLIENT_IP_HEADER") or ("x-real-ip" if os.getenv("RAILWAY_PROJECT_ID") else "")
+
+
+def client_ip(req: Request) -> str:
+    if IP_HEADER and req.headers.get(IP_HEADER):
+        return req.headers[IP_HEADER].strip()
+    # Behind a proxy the last hop it appended is the address it saw; earlier ones can be forged.
+    fwd = req.headers.get("x-forwarded-for", "")
+    return fwd.split(",")[-1].strip() if fwd and os.getenv("TRUST_PROXY", "1") == "1" else (req.client.host if req.client else "?")
+
+
+@app.middleware("http")
+async def guard(req: Request, call_next):
+    path = req.url.path
+    if path.startswith("/api/") and req.method != "OPTIONS":
+        if int(req.headers.get("content-length") or 0) > 1_500_000:
+            return JSONResponse({"code": "too_large", "detail": "Request too large."}, 413)
+        group = next((g for g in LIMITS if path.startswith(g)), "/api")
+        cap, now, q = LIMITS.get(group, 120), time.time(), _HITS[f"{client_ip(req)}|{group}"]
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= cap:
+            return JSONResponse({"code": "slow_down", "detail": "Too many requests; try again in a minute."}, 429, headers={"Retry-After": "60"})
+        q.append(now)
+        if len(_HITS) > 5000:
+            for k in [k for k, v in _HITS.items() if not v or now - v[-1] > 60]:
+                _HITS.pop(k, None)
+    res = await call_next(req)
+    res.headers["X-Content-Type-Options"] = "nosniff"
+    res.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return res
+
+
+@app.exception_handler(DataError)
+async def on_data_error(_, e: DataError):
+    return JSONResponse({"code": e.code, "detail": e.message, "info": e.info}, e.status)
+
+
+@app.exception_handler(sec_fetcher.FilingError)
+async def on_filing_error(_, e):
+    return JSONResponse({"code": e.code, "detail": e.message}, 502 if e.code.startswith("sec_") else 404)
+
+
+@app.exception_handler(RequestValidationError)
+async def on_invalid(_, e: RequestValidationError):
+    x = e.errors()[0]
+    return JSONResponse({"code": "invalid", "detail": f"{'.'.join(map(str, x['loc'][1:]))}: {x['msg']}"}, 422)
+
+
+@app.exception_handler(Exception)
+async def on_crash(_, e: Exception):
+    log.exception("unhandled", exc_info=e)
+    return JSONResponse({"code": "server_error", "detail": "Unexpected server error."}, 500)
+
+
+run = asyncio.to_thread
+Period = Literal["1mo", "3mo", "6mo", "1y", "2y", "3y", "5y", "10y", "max"]
+
+
+def base_ccy(c: Optional[str]) -> Optional[str]:
+    if not c:
+        return None
+    c = c.upper()
+    if c not in data.BASES:
+        raise DataError("bad_currency", f"Unsupported currency {c}.", 400)
+    return c
+
+
+# --------------------------------------------------------------------------- frontend
+STATIC = {"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript", "icon.svg": "image/svg+xml", "icon-192.png": "image/png", "icon-512.png": "image/png"}
+
+
+@app.head("/", include_in_schema=False)
+@app.get("/", include_in_schema=False)
+async def home():
+    return FileResponse(ROOT / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/lang/{code}.json", include_in_schema=False)
+async def language(code: str):
+    f = ROOT / "lang" / f"{code}.json"
+    if not re.fullmatch(r"[a-z]{2}", code) or not f.exists():
+        return JSONResponse({"code": "not_found", "detail": "No such language."}, 404)
+    return FileResponse(f, media_type="application/json", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/{name}", include_in_schema=False)
+async def static_file(name: str):
+    if name not in STATIC:
+        return JSONResponse({"code": "not_found", "detail": "Not found."}, 404)
+    return FileResponse(ROOT / name, media_type=STATIC[name], headers={"Cache-Control": "no-cache" if name == "sw.js" else "public, max-age=86400"})
+
+
+@app.head("/api/health", include_in_schema=False)
+@app.get("/api/health")
+async def health():
+    # Must answer 200 even without a database: hosts use this address to decide whether the app started.
+    try:
+        storage = (await asyncio.wait_for(run(store), 4)).kind
+    except Exception as e:
+        log.error("storage unavailable: %s", type(e).__name__)
+        storage = "unavailable"
+    return {"ok": True, "version": VERSION, "storage": storage, "language_model": qa_chain.model_ready(), "sec_contact": bool(os.getenv("SEC_CONTACT_EMAIL")), "cron": bool(os.getenv("CRON_KEY"))}
+
+
+# --------------------------------------------------------------------------- markets
+@app.get("/api/regions")
+async def regions():
+    return {k: {"currency": v[0], "index": v[2], "watchlist": v[3]} for k, v in data.REGIONS.items()}
+
+
+@app.get("/api/markets/live")
+async def live(region: str = "TR", refresh: bool = False):
+    return await run(data.live_markets, region.upper(), refresh)
+
+
+@app.get("/api/search")
+async def search(q: str = ""):
+    return {"results": await run(data.search_symbols, q)}
+
 
 @app.websocket("/ws/live")
-async def live_telemetry_ws(websocket: WebSocket):
-    await websocket.accept()
+async def ws_live(ws: WebSocket, region: str = "TR"):
+    await ws.accept()
     try:
         while True:
-            payload = await asyncio.to_thread(fetch_tr_global_markets)
-            await websocket.send_text(json.dumps(payload))
-            await asyncio.sleep(25)
-    except WebSocketDisconnect:
+            try:
+                await ws.send_json(await run(data.live_markets, region.upper(), False))
+            except DataError:
+                pass  # keep the socket; the next round may succeed
+            await asyncio.sleep(30)
+    except (WebSocketDisconnect, RuntimeError):
         pass
 
-@app.get("/")
-def serve_index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
-@app.get("/api/health")
-def health_check():
-    return {"status": "online", "engine": "Inertia Quant Core", "rag_ready": RAG_AVAILABLE}
+@app.get("/api/chart/{symbol}")
+async def chart(symbol: str, period: Period = "6mo", base: Optional[str] = None):
+    def work():
+        sym = clean_symbols([symbol])[0]
+        px, info = aligned_prices([sym], period, base_ccy(base), 5)
+        s = px[sym]
+        return {"symbol": sym, "currency": info["converted_to"] or data.MINOR.get(info["currencies"][sym], (info["currencies"][sym],))[0], "dates": [d.strftime("%Y-%m-%d") for d in s.index], "close": [float(f"{v:.8g}") for v in s]}
 
-# ==============================================================================
-# PERSONAL PORTFOLIO LIVE VALUATION (USD + TRY)
-# ==============================================================================
-@app.post("/api/portfolio/evaluate")
-def evaluate_personal_portfolio(req: PortfolioEvalRequest):
-    if not req.items:
-        return {"usd_try": 34.5, "total_usd": 0, "total_try": 0, "pnl_usd": 0, "pnl_pct": 0, "rows": []}
+    return await run(work)
 
-    mkt = fetch_tr_global_markets()
-    usd_try = mkt.get("usd_try", 34.50)
 
-    tickers = list(set([it.ticker.upper().strip() for it in req.items if it.ticker.strip()]))
-    raw_df = yf.download(tickers, period="5d", progress=False, threads=True)["Close"]
-    if isinstance(raw_df, pd.Series):
-        raw_df = raw_df.to_frame(name=tickers[0])
+# --------------------------------------------------------------------------- portfolio construction
+class OptimiseIn(BaseModel):
+    tickers: list[str] = Field(max_length=60)
+    period: Period = "2y"
+    risk_free_rate: float = Field(4.25, ge=-5, le=200)
+    simulations: int = 1200
+    method: Literal["sample", "ledoit_wolf", "hrp"] = "sample"
+    min_weight: float = Field(0, ge=0, le=1)
+    max_weight: float = Field(1, gt=0, le=1)
+    base: Optional[str] = None
 
-    rows = []
-    tot_val_usd = 0.0
-    tot_cost_usd = 0.0
 
-    for it in req.items:
-        sym = it.ticker.upper().strip()
-        try:
-            spot = float(raw_df[sym].dropna().iloc[-1]) if sym in raw_df.columns else it.avg_cost
-        except Exception:
-            spot = it.avg_cost
-
-        is_try = sym.endswith(".IS") or it.currency.upper() == "TRY"
-        spot_usd = (spot / usd_try) if is_try else spot
-        cost_usd = (it.avg_cost / usd_try) if is_try else it.avg_cost
-
-        val_usd = spot_usd * it.qty
-        cst_usd = cost_usd * it.qty
-        pnl_usd = val_usd - cst_usd
-        pnl_pct = ((spot / it.avg_cost) - 1) * 100 if it.avg_cost > 0 else 0.0
-
-        tot_val_usd += val_usd
-        tot_cost_usd += cst_usd
-
-        rows.append({
-            "ticker": sym,
-            "qty": it.qty,
-            "avg_cost": round(it.avg_cost, 2),
-            "spot": round(spot, 2),
-            "currency": "TRY" if is_try else "USD",
-            "val_usd": round(val_usd, 2),
-            "val_try": round(val_usd * usd_try, 2),
-            "pnl_pct": round(pnl_pct, 2)
-        })
-
-    tot_pnl_usd = tot_val_usd - tot_cost_usd
-    tot_pnl_pct = ((tot_val_usd / tot_cost_usd) - 1) * 100 if tot_cost_usd > 0 else 0.0
-
-    return {
-        "usd_try": round(usd_try, 4),
-        "total_usd": round(tot_val_usd, 2),
-        "total_try": round(tot_val_usd * usd_try, 2),
-        "pnl_usd": round(tot_pnl_usd, 2),
-        "pnl_try": round(tot_pnl_usd * usd_try, 2),
-        "pnl_pct": round(tot_pnl_pct, 2),
-        "rows": rows
-    }
-
-# ==============================================================================
-# PAPER TRADING ALGORITHMIC BOT SIMULATOR (RSI + EMA CROSSOVER)
-# ==============================================================================
-@app.post("/api/bot/simulate")
-def simulate_trading_bot(req: BotSimRequest):
-    sym = req.ticker.upper().strip()
-    df = yf.Ticker(sym).history(period=req.period)
-    if len(df) < 30:
-        raise HTTPException(status_code=404, detail="Simülasyon için yeterli veri yok.")
-
-    close = df["Close"]
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = -delta.clip(upper=0).rolling(14).mean()
-    rsi = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
-    ema20 = close.ewm(span=20, adjust=False).mean()
-
-    cash = req.initial_cash
-    shares = 0.0
-    equity_curve = []
-    trades = []
-
-    for i in range(len(df)):
-        dt_str = df.index[i].strftime("%Y-%m-%d")
-        px = float(close.iloc[i])
-        r_val = float(rsi.iloc[i]) if pd.notna(rsi.iloc[i]) else 50.0
-        e_val = float(ema20.iloc[i])
-
-        # Alım Sinyali: RSI aşırı satım altında veya fiyat EMA20 üstünde momentum
-        if cash > 0 and (r_val <= req.rsi_buy or (px > e_val and r_val < 52)):
-            shares = cash / px
-            trades.append({"date": dt_str, "side": "AL (BUY)", "price": round(px, 2), "rsi": round(r_val, 1), "value": round(cash, 2)})
-            cash = 0.0
-        # Satım Sinyali: RSI aşırı alım üstünde
-        elif shares > 0 and r_val >= req.rsi_sell:
-            cash = shares * px
-            trades.append({"date": dt_str, "side": "SAT (SELL)", "price": round(px, 2), "rsi": round(r_val, 1), "value": round(cash, 2)})
-            shares = 0.0
-
-        tot_eq = cash + (shares * px)
-        equity_curve.append(round(tot_eq, 2))
-
-    final_eq = equity_curve[-1]
-    bot_ret = ((final_eq / req.initial_cash) - 1) * 100
-    bh_ret = ((float(close.iloc[-1]) / float(close.iloc[0])) - 1) * 100
-
-    return {
-        "ticker": sym,
-        "initial_cash": req.initial_cash,
-        "final_equity": round(final_eq, 2),
-        "bot_return_pct": round(bot_ret, 2),
-        "buy_hold_pct": round(bh_ret, 2),
-        "trade_count": len(trades),
-        "trades": trades[-12:][::-1],
-        "dates": [d.strftime("%Y-%m-%d") for d in df.index],
-        "equity": equity_curve
-    }
-
-# ==============================================================================
-# TECHNICAL CHART & BATCH SCREENER ENDPOINTS
-# ==============================================================================
-@app.get("/api/chart/{ticker}")
-def get_technical_chart(ticker: str, period: str = "6mo"):
-    sym = ticker.upper().strip()
-    df = yf.Ticker(sym).history(period=period)
-    if df.empty:
-        raise HTTPException(status_code=404, detail="Veri bulunamadı.")
-    close = df["Close"]
-    sma20 = close.rolling(20).mean()
-    std20 = close.rolling(20).std()
-    bb_upper = sma20 + (2 * std20)
-    bb_lower = sma20 - (2 * std20)
-
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = -delta.clip(upper=0).rolling(14).mean()
-    rsi = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
-
-    return {
-        "ticker": sym,
-        "dates": [d.strftime("%Y-%m-%d") for d in df.index],
-        "close": [round(float(x), 4 if "TRY" in sym else 2) for x in close],
-        "sma20": [round(float(x), 4 if "TRY" in sym else 2) if pd.notna(x) else None for x in sma20],
-        "bb_upper": [round(float(x), 4 if "TRY" in sym else 2) if pd.notna(x) else None for x in bb_upper],
-        "bb_lower": [round(float(x), 4 if "TRY" in sym else 2) if pd.notna(x) else None for x in bb_lower],
-        "rsi": [round(float(x), 1) if pd.notna(x) else 50.0 for x in rsi]
-    }
-
-@app.post("/api/screener")
-def run_quant_screener(req: ScreenerRequest):
-    symbols = [s.upper().strip() for s in req.tickers if s.strip()]
-    if not symbols:
-        return {"signals": []}
-    raw_df = yf.download(symbols, period="6mo", progress=False, threads=True)["Close"]
-    if isinstance(raw_df, pd.Series):
-        raw_df = raw_df.to_frame(name=symbols[0])
-
-    results = []
-    for sym in symbols:
-        try:
-            if sym not in raw_df.columns:
-                continue
-            close = raw_df[sym].dropna()
-            if len(close) < 35:
-                continue
-            last_price = float(close.iloc[-1])
-            prev_price = float(close.iloc[-2])
-            chg_1d = ((last_price / prev_price) - 1) * 100
-
-            delta = close.diff()
-            gain = delta.clip(lower=0).rolling(14).mean()
-            loss = -delta.clip(upper=0).rolling(14).mean()
-            rsi = float((100 - (100 / (1 + (gain / loss.replace(0, np.nan))))).iloc[-1])
-
-            ema12 = close.ewm(span=12, adjust=False).mean()
-            ema26 = close.ewm(span=26, adjust=False).mean()
-            macd_line = ema12 - ema26
-            macd_hist = float((macd_line - macd_line.ewm(span=9, adjust=False).mean()).iloc[-1])
-
-            ret_20d = ((last_price / float(close.iloc[-21])) - 1) * 100
-            ann_vol = float(close.pct_change().dropna().std() * np.sqrt(252) * 100)
-
-            score = (2 if rsi < 35 else (-2 if rsi > 70 else 0)) + (1.5 if macd_hist > 0 else -1.5) + (1 if ret_20d > 0 else 0)
-            signal = "GÜÇLÜ AL" if score >= 2.5 else ("BİRİKTİR" if score > 0.5 else ("AZALT" if score < -1.5 else "NÖTR"))
-
-            results.append({
-                "ticker": sym,
-                "price": round(last_price, 2),
-                "change_1d": round(chg_1d, 2),
-                "ret_20d": round(ret_20d, 2),
-                "rsi": round(rsi, 1),
-                "macd_hist": round(macd_hist, 3),
-                "volatility": round(ann_vol, 1),
-                "signal": signal
-            })
-        except Exception:
-            continue
-    return {"signals": results}
-
-# ==============================================================================
-# MARKOWITZ & BACKTEST ENGINES
-# ==============================================================================
 @app.post("/api/optimize")
-def optimize_portfolio(req: OptimizeRequest):
-    tickers = [t.upper().strip() for t in req.tickers if t.strip()]
-    if len(tickers) < 2:
-        raise HTTPException(status_code=400, detail="En az 2 varlık girilmelidir.")
-    data = yf.download(tickers, period=req.period, progress=False, threads=True)["Close"]
-    if isinstance(data, pd.Series):
-        raise HTTPException(status_code=400, detail="Çoklu varlık verisi çekilemedi.")
-    data = data.dropna()
-    if len(data) < 40:
-        raise HTTPException(status_code=404, detail="Yeterli tarihsel veri yok.")
+async def optimise(q: OptimiseIn):
+    def work():
+        px, info = aligned_prices(clean_symbols(q.tickers, 25), q.period, base_ccy(q.base))
+        return {**quant.optimise(px, q.risk_free_rate, q.method, q.simulations, q.min_weight, q.max_weight), "info": info}
 
-    valid_tickers = list(data.columns)
-    returns = data.pct_change().dropna()
-    mean_returns = returns.mean() * 252
-    cov_matrix = returns.cov() * 252
-    corr_matrix = returns.corr()
+    return await run(work)
 
-    rf = req.risk_free_rate / 100.0
-    n = len(valid_tickers)
-    sims = min(max(req.simulations, 1000), 8000)
 
-    weights_record = np.random.dirichlet(np.ones(n), size=sims)
-    port_returns = weights_record @ mean_returns.values
-    port_vols = np.sqrt(np.einsum('ij,jk,ik->i', weights_record, cov_matrix.values, weights_record))
-    sharpe_ratios = (port_returns - rf) / np.where(port_vols > 0, port_vols, 1e-6)
+class BacktestIn(BaseModel):
+    weights: dict[str, float]
+    benchmark: str = "SPY"
+    period: Period = "3y"
+    initial_capital: float = Field(10000, gt=0, le=1e12)
+    rebalance: Literal["none", "monthly", "quarterly", "yearly"] = "monthly"
+    cost_bps: float = Field(0, ge=0, le=500)
+    risk_free_rate: float = Field(4.25, ge=-5, le=200)
+    base: Optional[str] = None
 
-    max_sharpe_idx = int(np.argmax(sharpe_ratios))
-    min_vol_idx = int(np.argmin(port_vols))
 
-    step = max(1, sims // 550)
-    scatter = [{"x": round(float(port_vols[i]*100), 2), "y": round(float(port_returns[i]*100), 2)} for i in range(0, sims, step)]
+def tidy_weights(w: dict[str, float]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k, v in w.items():
+        k = clean_symbols([k])[0]
+        out[k] = out.get(k, 0) + v
+    return out
 
-    return {
-        "tickers": valid_tickers,
-        "scatter": scatter,
-        "max_sharpe": {
-            "return_pct": round(float(port_returns[max_sharpe_idx] * 100), 2),
-            "vol_pct": round(float(port_vols[max_sharpe_idx] * 100), 2),
-            "sharpe": round(float(sharpe_ratios[max_sharpe_idx]), 2),
-            "weights": {valid_tickers[i]: round(float(weights_record[max_sharpe_idx, i] * 100), 2) for i in range(n)}
-        },
-        "min_vol": {
-            "return_pct": round(float(port_returns[min_vol_idx] * 100), 2),
-            "vol_pct": round(float(port_vols[min_vol_idx] * 100), 2),
-            "sharpe": round(float(sharpe_ratios[min_vol_idx]), 2),
-            "weights": {valid_tickers[i]: round(float(weights_record[min_vol_idx, i] * 100), 2) for i in range(n)}
-        },
-        "correlation": corr_matrix.round(2).values.tolist()
-    }
 
 @app.post("/api/backtest")
-def run_portfolio_backtest(req: BacktestRequest):
-    tickers = [t.upper().strip() for t in req.weights.keys() if req.weights[t] > 0]
-    raw_w = np.array([req.weights[t] for t in req.weights.keys() if req.weights[t] > 0], dtype=float)
-    if len(tickers) == 0 or raw_w.sum() <= 0:
-        raise HTTPException(status_code=400, detail="Geçerli varlık ağırlıkları girilmelidir.")
-    weights = raw_w / raw_w.sum()
+async def do_backtest(q: BacktestIn):
+    def work():
+        w = tidy_weights(q.weights)
+        bench = clean_symbols([q.benchmark])[0] if q.benchmark else None
+        px, info = aligned_prices(clean_symbols([*w, *([bench] if bench else [])], 26), q.period, base_ccy(q.base))
+        lost = [t for t in w if t in info["missing"]]
+        if lost:  # silently re-weighting would answer a different question
+            raise DataError("missing_symbols", "No price data for: " + ", ".join(lost), 404, symbols=lost)
+        return {**quant.backtest(px, w, bench, q.initial_capital, q.rebalance, q.cost_bps, q.risk_free_rate), "info": info}
 
-    all_symbols = list(set(tickers + [req.benchmark.upper()]))
-    data = yf.download(all_symbols, period=req.period, progress=False, threads=True)["Close"]
-    if isinstance(data, pd.Series):
-        data = data.to_frame(name=all_symbols[0])
-    data = data.dropna()
-    if len(data) < 30:
-        raise HTTPException(status_code=404, detail="Yeterli tarihsel veri bulunamadı.")
+    return await run(work)
 
-    daily_ret = data[tickers].pct_change().fillna(0.0)
-    bench_ret = data[req.benchmark.upper()].pct_change().fillna(0.0)
 
-    port_values = [req.initial_capital]
-    current_holdings = weights * req.initial_capital
-    prev_month = daily_ret.index[0].month
+class LensIn(BaseModel):
+    weights: dict[str, float]
+    region: str = "TR"
+    currency: Optional[str] = None
+    period: Period = "5y"
+    first: float = Field(10000, ge=0, le=1e13)
+    monthly: float = Field(0, ge=0, le=1e13)
+    current_inflation: Optional[float] = Field(None, ge=-20, le=2000)
 
-    for i in range(1, len(daily_ret)):
-        r_vec = daily_ret.iloc[i].values
-        current_holdings = current_holdings * (1.0 + r_vec)
-        total_val = float(current_holdings.sum())
-        if req.rebalance_monthly and daily_ret.index[i].month != prev_month:
-            current_holdings = weights * total_val
-            prev_month = daily_ret.index[i].month
-        port_values.append(total_val)
 
-    port_series = pd.Series(port_values, index=daily_ret.index)
-    bench_series = req.initial_capital * (1.0 + bench_ret).cumprod()
+@app.post("/api/lens")
+async def reality_lens(q: LensIn):
+    def work():
+        reg = q.region.upper() if q.region.upper() in data.REGIONS else "US"
+        ccy, _, index, _ = data.REGIONS[reg]
+        base = base_ccy(q.currency) or ccy
+        w = tidy_weights(q.weights)
+        alts = {"gold": "GC=F", "sp500": "^GSPC", "home_index": index}
+        if index == "^GSPC":
+            alts.pop("home_index")
+        alts = {k: s for k, s in alts.items() if s not in w}
+        px, info = aligned_prices(clean_symbols([*w, *alts.values()], 20), q.period, base)
+        lost = [t for t in w if t in info["missing"]]
+        if lost:
+            raise DataError("missing_symbols", "No price data for: " + ", ".join(lost), 404, symbols=lost)
+        if base != "USD":
+            fx = data.raw_closes([data.fx_symbol(base)], q.period).iloc[:, 0]
+            px["USD_CASH"] = fx.reindex(px.index.union(fx.index)).ffill().bfill().reindex(px.index)
+            alts["dollar"] = "USD_CASH"
+        cpi = data.annual_inflation(reg)
+        level, est = data.price_level(px.index, cpi, q.current_inflation)
+        out = quant.lens(px, w, alts, level, q.first, q.monthly)
+        years = {str(y): round(cpi.get(y, q.current_inflation if q.current_inflation is not None else cpi[max(cpi)] if cpi else 0), 1) for y in sorted(set(px.index.year))} if level is not None else {}
+        return {**out, "currency": base, "region": reg, "home_index": index, "info": info, "inflation_by_year": years, "inflation_estimated_years": est if level is not None else [], "inflation_last_official": max(cpi) if cpi else None}
 
-    p_daily = port_series.pct_change().dropna()
-    years = len(port_series) / 252.0
-    cagr = ((port_series.iloc[-1] / req.initial_capital) ** (1.0 / max(years, 0.1)) - 1.0) * 100
-    bench_cagr = ((bench_series.iloc[-1] / req.initial_capital) ** (1.0 / max(years, 0.1)) - 1.0) * 100
+    return await run(work)
 
-    ann_vol = float(p_daily.std() * np.sqrt(252) * 100)
-    rf = 4.25
-    sharpe = (cagr - rf) / ann_vol if ann_vol > 0 else 0.0
 
-    downside = p_daily[p_daily < 0]
-    down_vol = float(downside.std() * np.sqrt(252) * 100) if len(downside) > 0 else ann_vol
-    sortino = (cagr - rf) / down_vol if down_vol > 0 else 0.0
+class ScreenerIn(BaseModel):
+    tickers: list[str] = Field(max_length=80)
 
-    cum_max = port_series.cummax()
-    dd_series = ((port_series - cum_max) / cum_max) * 100
-    max_dd = float(dd_series.min())
-    calmar = cagr / abs(max_dd) if max_dd < 0 else 0.0
 
-    cov_pb = np.cov(p_daily, bench_ret.iloc[1:])[0, 1]
-    var_b = np.var(bench_ret.iloc[1:])
-    beta = float(cov_pb / var_b) if var_b > 0 else 1.0
+@app.post("/api/screener")
+async def screener(q: ScreenerIn):
+    def work():
+        syms = clean_symbols(q.tickers, 40)
+        px = data.raw_closes(syms, "1y")
+        rows = [r for s in syms if s in px.columns and (r := quant.screen_row(s, px[s]))]
+        return {"signals": rows, "missing": [s for s in syms if s not in {r["ticker"] for r in rows}]}
 
-    var_95 = float(np.percentile(p_daily, 5) * 100)
-    cvar_95 = float(p_daily[p_daily <= np.percentile(p_daily, 5)].mean() * 100)
-    win_rate = float((p_daily > 0).mean() * 100)
+    return await run(work)
 
-    return {
-        "metrics": {
-            "final_value": round(float(port_series.iloc[-1]), 2),
-            "bench_final_value": round(float(bench_series.iloc[-1]), 2),
-            "cagr": round(cagr, 2),
-            "bench_cagr": round(bench_cagr, 2),
-            "ann_vol": round(ann_vol, 2),
-            "sharpe": round(sharpe, 2),
-            "sortino": round(sortino, 2),
-            "calmar": round(calmar, 2),
-            "max_dd": round(max_dd, 2),
-            "beta": round(beta, 2),
-            "var_95": round(var_95, 2),
-            "cvar_95": round(cvar_95, 2),
-            "win_rate": round(win_rate, 1)
-        },
-        "series": {
-            "dates": [d.strftime("%Y-%m-%d") for d in port_series.index],
-            "portfolio": [round(float(x), 2) for x in port_series.values],
-            "benchmark": [round(float(x), 2) for x in bench_series.values],
-            "drawdown": [round(float(x), 2) for x in dd_series.values]
-        }
-    }
 
-@app.get("/api/benchmark/report")
-def get_benchmark_report():
-    report_path = os.path.join(DATA_DIR, "benchmark_report.json")
-    if not os.path.exists(report_path):
-        raise HTTPException(status_code=404, detail="Benchmark raporu bulunamadı.")
-    with open(report_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+class BotIn(BaseModel):
+    ticker: str
+    period: Period = "1y"
+    initial_cash: float = Field(10000, gt=0, le=1e12)
+    rsi_buy: float = Field(38, ge=1, le=99)
+    rsi_sell: float = Field(72, ge=1, le=99)
+    cost_bps: float = Field(10, ge=0, le=500)
 
-@app.post("/api/sec-ai/ask")
-def query_sec_rag(req: AIQueryRequest):
-    if not RAG_AVAILABLE:
-        raise HTTPException(status_code=503, detail="RAG modülü aktif değil.")
-    return ask_sec_filing(req.question, ticker=req.ticker, k=req.top_k)
+
+@app.post("/api/bot/simulate")
+async def bot(q: BotIn):
+    def work():
+        sym = clean_symbols([q.ticker])[0]
+        px, info = aligned_prices([sym], q.period)
+        return {"ticker": sym, "currency": info["currencies"][sym], **quant.rule_bot(px[sym], q.initial_cash, q.rsi_buy, q.rsi_sell, q.cost_bps)}
+
+    return await run(work)
+
+
+class Holding(BaseModel):
+    ticker: str
+    qty: float = Field(gt=0, le=1e12)
+    avg_cost: float = Field(ge=0, le=1e12)
+    currency: str = "USD"
+
+
+class PortfolioIn(BaseModel):
+    items: list[Holding] = Field(max_length=100)
+    base: str = "USD"
+
+
+@app.post("/api/portfolio/evaluate")
+async def evaluate(q: PortfolioIn):
+    def work():
+        base = base_ccy(q.base)
+        if not q.items:
+            return {"base": base, "rows": [], "total": 0, "missing": []}
+        items = [(clean_symbols([i.ticker])[0], i) for i in q.items]
+        native = {s: data.symbol_currency(s) for s, _ in items}
+        ccys = {base} | {data.MINOR.get(c, (c,))[0] for c in native.values()} | {base_ccy(i.currency) for _, i in items}
+        px = data.raw_closes(list(dict.fromkeys([s for s, _ in items] + [data.fx_symbol(c) for c in sorted(ccys) if c != "USD"])), "5d").ffill().iloc[-1]
+        prev = data.raw_closes(list(dict.fromkeys([s for s, _ in items] + [data.fx_symbol(c) for c in sorted(ccys) if c != "USD"])), "5d")
+
+        def rate(c):  # base units per 1 unit of c
+            per = lambda x: 1.0 if x == "USD" else float(px[data.fx_symbol(x)]) if data.fx_symbol(x) in px.index and pd.notna(px[data.fx_symbol(x)]) else None
+            a, b = per(base), per(c)
+            if a is None or b is None:
+                raise DataError("no_fx", f"No exchange rate for {c if b is None else base}.", 404, currency=c if b is None else base)
+            return a / b
+
+        rows, missing = [], []
+        for sym, it in items:
+            if sym not in px.index or pd.isna(px[sym]):
+                missing.append(sym)
+                continue
+            major, div = data.MINOR.get(native[sym], (native[sym], 1.0))
+            spot, held = float(px[sym]) / div, it.currency.upper()
+            value, cost = spot * it.qty * rate(major), it.avg_cost * it.qty * rate(held)
+            s = prev[sym].dropna()
+            rows.append({"ticker": sym, "qty": it.qty, "avg_cost": it.avg_cost, "currency": held, "quote_currency": major, "spot": float(f"{spot:.8g}"), "value": round(value, 2), "cost": round(cost, 2),
+                         "pnl_pct": round((value / cost - 1) * 100, 2) if cost > 0 else None, "day_pct": round(float(s.iloc[-1] / s.iloc[-2] - 1) * 100, 2) if len(s) > 1 else None})
+        tot, cost = sum(r["value"] for r in rows), sum(r["cost"] for r in rows)
+        return {"base": base, "rows": rows, "missing": missing, "total": round(tot, 2), "cost": round(cost, 2), "pnl": round(tot - cost, 2), "pnl_pct": round((tot / cost - 1) * 100, 2) if cost > 0 else None,
+                "usd_rate": round(rate("USD"), 6), "rates": {c: round(rate(c), 8) for c in sorted(ccys)}}
+
+    return await run(work)
+
+
+# --------------------------------------------------------------------------- filings
+class AskIn(BaseModel):
+    ticker: str = Field(max_length=12)
+    question: str = Field(min_length=3, max_length=600)
+    top_k: int = Field(6, ge=1, le=12)
+    lang: str = Field("en", pattern="^[a-z]{2}$")
+
+
+@app.get("/api/sec-ai/companies")
+async def sec_companies(q: str = ""):
+    return {"results": await run(sec_fetcher.search_companies, q)}
+
 
 @app.post("/api/sec-ai/ingest/{ticker}")
-def ingest_sec_filing(ticker: str):
-    if not RAG_AVAILABLE:
-        raise HTTPException(status_code=503, detail="RAG modülü aktif değil.")
-    doc_data = fetch_latest_10k(ticker.upper())
-    file_path = os.path.join(DATA_DIR, "sec_filings", f"{ticker.upper()}_10K_{doc_data['filing_date']}.json")
-    index_filing_to_chroma(file_path)
-    return {"status": "indexed", "ticker": ticker.upper(), "filing_date": doc_data["filing_date"]}
+async def ingest(ticker: str):
+    def work():
+        ix = index_filing(sec_fetcher.fetch_latest_annual_report(ticker))
+        return {**ix.meta, "chunks_indexed": len(ix.chunks), "sections": list(dict.fromkeys(c["section"] for c in ix.chunks))}
+
+    return await run(work)
+
+
+@app.post("/api/sec-ai/ask")
+async def ask(q: AskIn):
+    return await run(qa_chain.ask_sec_filing, q.question, q.ticker, q.top_k, q.lang)
+
+
+# --------------------------------------------------------------------------- plain-language questions -> tool settings
+class PlanIn(BaseModel):
+    question: str = Field(min_length=3, max_length=400)
+    region: str = "US"
+
+
+PLAN_SCHEMA = {"type": "OBJECT", "properties": {
+    "tool": {"type": "STRING", "enum": ["lens", "backtest", "optimise", "chart", "screener", "montecarlo", "filing", "deposit", "position", "none"]},
+    "symbols": {"type": "ARRAY", "items": {"type": "STRING"}}, "weights": {"type": "ARRAY", "items": {"type": "NUMBER"}}, "amount": {"type": "NUMBER"}, "monthly": {"type": "NUMBER"}, "years": {"type": "NUMBER"}, "question": {"type": "STRING"}}, "required": ["tool", "symbols"]}
+PLAN_SYSTEM = """Translate the user's question about money into settings for one tool. You never answer the question and never state facts or figures of your own.
+Tools: lens = what a past investment became, after inflation, against gold and the dollar; backtest = past performance and risk of a basket; optimise = best weights for several assets; chart = price chart of one symbol;
+screener = scan several symbols; montecarlo = possible future of savings; filing = question about a company's annual report (put the question in "question"); deposit = bank deposit against foreign currency; position = how many units to buy; none = anything else.
+Use Yahoo Finance symbols (THYAO.IS, SAP.DE, BTC-USD, GC=F for gold). The user's home market is {region}. Fill amount, monthly and years only if the user stated them."""
+
+
+@app.post("/api/plan")
+async def plan(q: PlanIn):
+    if not qa_chain.model_ready():
+        raise DataError("no_model", "No language model is configured.", 503)
+
+    def work():
+        try:
+            text, _ = qa_chain.gemini(PLAN_SYSTEM.format(region=q.region[:2]), q.question, PLAN_SCHEMA)
+            p = json.loads(text)
+        except (qa_chain.ModelError, json.JSONDecodeError) as e:
+            raise DataError("no_model", "The language model did not answer.", 503) from e
+        syms = [s.strip().upper() for s in p.get("symbols") or [] if data.SYMBOL_RE.match(str(s).strip().upper())][:12]
+        num = lambda k, hi: min(max(float(p[k]), 0), hi) if isinstance(p.get(k), (int, float)) else None
+        ws = p.get("weights") or []
+        return {"tool": p["tool"], "symbols": syms, "weights": [max(0.0, float(x)) for x in ws] if len(ws) == len(syms) else [], "amount": num("amount", 1e13), "monthly": num("monthly", 1e13), "years": num("years", 40), "question": str(p.get("question") or "")[:400]}
+
+    return await run(work)
+
+
+# --------------------------------------------------------------------------- encrypted sync
+class VaultIn(BaseModel):
+    blob: str = Field(min_length=20, max_length=1_000_000, pattern=r"^[A-Za-z0-9+/=_.-]+$")
+    base_rev: int = Field(0, ge=0)
+
+
+VAULT_ID = re.compile(r"^[a-f0-9]{32}$")
+
+
+@app.put("/api/vault/{vid}")
+async def vault_put(vid: str, q: VaultIn, x_vault_token: str = Header(pattern="^[a-f0-9]{32,64}$")):
+    """Stores data the browser has already encrypted. The server never sees the key."""
+    if not VAULT_ID.match(vid):
+        raise DataError("bad_vault", "Invalid sync code.", 400)
+
+    def work():
+        db = store()
+        rows, _ = db.run("SELECT token, rev FROM vault WHERE id = ?", (vid,))
+        if not rows:
+            _, n = db.run("INSERT INTO vault (id, token, blob, rev, updated) VALUES (?, ?, ?, 1, ?) ON CONFLICT (id) DO NOTHING", (vid, x_vault_token, q.blob, time.time()))
+            if n == 1:
+                return {"rev": 1}
+            rows, _ = db.run("SELECT token, rev FROM vault WHERE id = ?", (vid,))
+        token, rev = rows[0]
+        if not hmac.compare_digest(token, x_vault_token):
+            raise DataError("bad_vault", "Invalid sync code.", 403)
+        _, n = db.run("UPDATE vault SET blob = ?, rev = rev + 1, updated = ? WHERE id = ? AND rev = ?", (q.blob, time.time(), vid, q.base_rev))
+        if n != 1:
+            raise DataError("vault_conflict", "Another device saved newer data.", 409, rev=rev)
+        return {"rev": q.base_rev + 1}
+
+    return await run(work)
+
+
+async def _vault(vid: str, token: str, sql: str):
+    def work():
+        rows, _ = store().run("SELECT token, blob, rev, updated FROM vault WHERE id = ?", (vid,))
+        if not rows or not hmac.compare_digest(rows[0][0], token):
+            raise DataError("no_vault", "Nothing is saved under this code.", 404)
+        if sql:
+            store().run(sql, (vid,))
+        return {"blob": rows[0][1], "rev": rows[0][2], "updated": rows[0][3]}
+
+    return await run(work)
+
+
+@app.get("/api/vault/{vid}")
+async def vault_get(vid: str, x_vault_token: str = Header()):
+    return await _vault(vid, x_vault_token, "")
+
+
+@app.delete("/api/vault/{vid}")
+async def vault_delete(vid: str, x_vault_token: str = Header()):
+    await _vault(vid, x_vault_token, "DELETE FROM vault WHERE id = ?")
+    return {"deleted": True}
+
+
+# --------------------------------------------------------------------------- alerts
+class AlertIn(BaseModel):
+    symbol: str = Field(max_length=20)
+    kind: Literal["above", "below", "move"]
+    level: float = Field(gt=0, lt=1e12)
+    lang: str = "en"
+    push: Optional[dict] = None
+
+
+Owner = Header(pattern="^[a-f0-9]{32}$")
+
+
+@app.get("/api/push/key")
+async def push_key():
+    return {"key": await run(alerts.vapid_public)}
+
+
+@app.get("/api/alerts")
+async def alerts_get(x_owner: str = Owner):
+    return {"alerts": await run(alerts.listing, x_owner), "cron": bool(os.getenv("CRON_KEY"))}
+
+
+@app.post("/api/alerts")
+async def alerts_add(q: AlertIn, x_owner: str = Owner):
+    return await run(alerts.add, x_owner, q.symbol, q.kind, q.level, q.lang, q.push)
+
+
+@app.delete("/api/alerts/{aid}")
+async def alerts_delete(aid: str, x_owner: str = Owner):
+    return {"deleted": await run(alerts.remove, x_owner, aid)}
+
+
+@app.get("/api/cron/alerts")
+async def cron(x_cron_key: str = Header("")):
+    key = os.getenv("CRON_KEY", "")
+    if not key or not hmac.compare_digest(key.encode(), x_cron_key.encode()):
+        raise DataError("forbidden", "Wrong or missing cron key.", 403)
+    return await run(alerts.check)
