@@ -1,4 +1,4 @@
-"""INERTIA QUANT 5.0 - API server.
+"""INERTIA QUANT 5.1 - API server.
 
 Run:  uvicorn server:app --host 0.0.0.0 --port 8000
 Settings (all optional) are documented in .env.example.
@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, Query, Request, WebSocket, WebSocketDisconn
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 try:
@@ -33,13 +33,13 @@ try:
 except ImportError:
     pass
 
-from engine import alerts, claims, daily, data, decisions, quant, track
+from engine import alerts, claims, classroom, daily, data, decisions, i18n, pages, quant, reminders, track
 from engine.data import DataError, aligned_prices, clean_symbols
 from engine.store import store
 from rag_engine import compare, qa_chain, sec_fetcher
 from rag_engine.parser_chunker import drop_upload, index_filing, save_upload
 
-VERSION = "5.0.0"
+VERSION = "5.1.0"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("inertia")
 
@@ -51,6 +51,10 @@ async def alert_loop():
             await asyncio.to_thread(alerts.check)
         except Exception:
             log.exception("alert check failed")
+        try:
+            await asyncio.to_thread(reminders.check)
+        except Exception:
+            log.exception("reminder check failed")
 
 
 async def track_loop():
@@ -77,7 +81,7 @@ app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in os.getenv("
 
 # --------------------------------------------------------------------------- limits & errors
 _HITS: dict[str, deque] = defaultdict(deque)
-LIMITS = {"/api/sec-ai": 12, "/api/report": 12, "/api/claim": 30, "/api/plan": 15, "/api/vault": 20, "/api/alerts": 30}
+LIMITS = {"/api/sec-ai": 12, "/api/report": 12, "/api/claim": 30, "/api/plan": 15, "/api/vault": 20, "/api/alerts": 30, "/api/reminders": 30, "/api/class": 90, "/c/": 90, "/d/": 60}
 
 
 # Railway reports the visitor in X-Real-IP. Other hosts: the last X-Forwarded-For hop, unless CLIENT_IP_HEADER names one.
@@ -165,6 +169,95 @@ async def language(code: str):
     if not re.fullmatch(r"[a-z]{2}", code) or not f.exists():
         return JSONResponse({"code": "not_found", "detail": "No such language."}, 404)
     return FileResponse(f, media_type="application/json", headers={"Cache-Control": "public, max-age=3600"})
+
+
+def origin(req: Request) -> str:
+    """Address used in links and previews: PUBLIC_URL, or the host the visitor asked for."""
+    fixed = os.getenv("PUBLIC_URL", "").rstrip("/")
+    if fixed:
+        return fixed
+    host = req.headers.get("host", "")
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,200}(:\d{1,5})?", host):
+        return ""
+    proto = req.headers.get("x-forwarded-proto", req.url.scheme).split(",")[0].strip()
+    return f"{'https' if proto == 'https' else 'http'}://{host}"
+
+
+def page_lang(req: Request, l: Optional[str]) -> str:
+    want = l or req.headers.get("accept-language", "en")[:2].lower()
+    return i18n.pick(want)
+
+
+def missing_page(lang: str) -> HTMLResponse:
+    t = i18n.T("Bu sayfa artık yok.|This page is gone.|Diese Seite gibt es nicht mehr.", lang)
+    return HTMLResponse(pages._shell(t, t, "/claims", lang, "", f'<h1>{t}</h1><a class="go" href="/?lang={lang}">INERTIA QUANT</a>', index=False), 404)
+
+
+HTML_HEAD = {"Cache-Control": "public, max-age=300", "Vary": "Accept-Language", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'"}
+PIC_HEAD = {"Cache-Control": "public, max-age=86400"}
+
+
+@app.get("/c/{cid}.png", include_in_schema=False)
+async def claim_png(cid: str, l: str = "en"):
+    lang = i18n.pick(l)
+    return Response(await run(lambda: pages.claim_picture(pages.load(cid), lang)), media_type="image/png", headers=PIC_HEAD)
+
+
+@app.head("/c/{cid}", include_in_schema=False)
+@app.get("/c/{cid}", include_in_schema=False)
+async def claim_html(cid: str, req: Request, l: Optional[str] = None):
+    lang = page_lang(req, l)
+    try:
+        row = await run(pages.load, cid)
+    except DataError:
+        return missing_page(lang)
+    return HTMLResponse(pages.claim_page(row, lang, origin(req)), headers=HTML_HEAD)
+
+
+@app.get("/d/{gid}.png", include_in_schema=False)
+async def duel_png(gid: str, l: str = "en"):
+    lang = i18n.pick(l)
+
+    def work():
+        d = daily.duel(gid)
+        return pages.duel_picture(d, d["no"], lang)
+
+    return Response(await run(work), media_type="image/png", headers=PIC_HEAD)
+
+
+@app.head("/d/{gid}", include_in_schema=False)
+@app.get("/d/{gid}", include_in_schema=False)
+async def duel_html(gid: str, req: Request, l: Optional[str] = None):
+    lang = page_lang(req, l)
+    try:
+        d = await run(daily.duel, gid)
+    except DataError:
+        return missing_page(lang)
+    return HTMLResponse(pages.duel_page(gid, {"right": d["right"], "edge_pct": 1 if d["beat"] else -1}, lang, origin(req)), headers=HTML_HEAD)
+
+
+@app.get("/claims", include_in_schema=False)
+async def archive_html(req: Request, l: Optional[str] = None):
+    return HTMLResponse(await run(pages.archive_page, page_lang(req, l), origin(req)), headers=HTML_HEAD)
+
+
+@app.get("/robots.txt", include_in_schema=False)
+async def robots(req: Request):
+    return Response(f"User-agent: *\nDisallow: /api/\nDisallow: /d/\nSitemap: {origin(req)}/sitemap.xml\n", media_type="text/plain")
+
+
+@app.get("/sitemap.xml", include_in_schema=False)
+async def sitemap(req: Request):
+    o = origin(req).replace("&", "&amp;")
+    rows, _ = await run(lambda: store().run("SELECT id, checked FROM claims ORDER BY hits DESC LIMIT 5000"))
+    urls = f"<url><loc>{o}/</loc></url><url><loc>{o}/claims</loc></url>" + "".join(f"<url><loc>{o}/c/{i}</loc><lastmod>{time.strftime('%Y-%m-%d', time.gmtime(t))}</lastmod></url>" for i, t in rows)
+    return Response(f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>', media_type="application/xml")
+
+
+@app.post("/share", include_in_schema=False)
+async def share_target():
+    """Reached only when the service worker is not running yet; it normally handles shared pictures."""
+    return RedirectResponse("/?tab=tab-claim", 303)
 
 
 @app.get("/{name}", include_in_schema=False)
@@ -443,30 +536,105 @@ class ClaimIn(BaseModel):
     base: Optional[str] = None
 
 
+def _check_claim(q: ClaimIn, region: str, base: str) -> dict:
+    if q.kind == "promise":
+        if not q.rate:
+            raise DataError("claim_open", "The promised rate is missing.", 400)
+        return claims.check_promise(q.rate, q.freq, q.sure, region, base)
+    syms = clean_symbols(q.symbols, 2)
+    if q.kind == "strategy":
+        p = {"rsi": {"buy": 30, "sell": 70}, "ma": {"fast": 50, "slow": 200}, "dip": {"drop": 10}}[q.rule]
+        p.update({k: v for k, v in q.params.items() if k in p})
+        if q.rule == "dip" and not 1 <= p["drop"] <= 80:
+            raise DataError("bad_rule", "Choose a fall between 1% and 80%.", 400)
+        return claims.check_strategy(syms[0], q.rule, p, q.claimed, q.months, q.since)
+    if q.kind == "compare":
+        if len(syms) < 2:
+            raise DataError("need_two", "Two different assets are needed.", 400)
+        return claims.check_compare(syms[0], syms[1], q.months, q.since, region, base)
+    if not q.claimed:
+        raise DataError("claim_open", "The claimed gain is missing.", 400)
+    return claims.check_return(syms[0], q.claimed, q.months, q.since, region, base)
+
+
 @app.post("/api/claim/check")
 async def claim_check(q: ClaimIn):
     region = q.region.upper() if q.region.upper() in data.REGIONS else "US"
     base = base_ccy(q.base) or data.REGIONS[region][0]
 
+    return await run(_check_claim, q, region, base)
+
+
+def _claim_form(q: ClaimIn, region: str, base: str, result: dict) -> dict:
+    """The claim without anything the visitor typed, always in the same order, so equal claims share a page."""
+    f = {"kind": q.kind, "region": region, "base": base, "symbols": [] if q.kind == "promise" else result.get("symbols") or [result["symbol"]]}
+    if q.kind == "promise":
+        return {**f, "rate": round(q.rate, 3), "freq": q.freq, "sure": q.sure}
+    f.update({"since": q.since, "months": None if q.since else round(q.months or (60 if q.kind == "compare" else 120), 1)})
+    if q.kind == "return":
+        f["claimed"] = round(q.claimed, 3)
+    if q.kind == "strategy":
+        f.update(rule=q.rule, params=result["params"], claimed=round(q.claimed, 3) if q.claimed else None)
+    return f
+
+
+@app.post("/api/claim/link")
+async def claim_link(q: ClaimIn):
+    """Publishes a checked claim at its own address and in the archive. The verdict is computed here, never taken from the browser."""
+    region = q.region.upper() if q.region.upper() in data.REGIONS else "US"
+    base = base_ccy(q.base) or data.REGIONS[region][0]
+
     def work():
-        if q.kind == "promise":
-            if not q.rate:
-                raise DataError("claim_open", "The promised rate is missing.", 400)
-            return claims.check_promise(q.rate, q.freq, q.sure, region, base)
-        syms = clean_symbols(q.symbols, 2)
-        if q.kind == "strategy":
-            p = {"rsi": {"buy": 30, "sell": 70}, "ma": {"fast": 50, "slow": 200}, "dip": {"drop": 10}}[q.rule]
-            p.update({k: v for k, v in q.params.items() if k in p})
-            if q.rule == "dip" and not 1 <= p["drop"] <= 80:
-                raise DataError("bad_rule", "Choose a fall between 1% and 80%.", 400)
-            return claims.check_strategy(syms[0], q.rule, p, q.claimed, q.months, q.since)
-        if q.kind == "compare":
-            if len(syms) < 2:
-                raise DataError("need_two", "Two different assets are needed.", 400)
-            return claims.check_compare(syms[0], syms[1], q.months, q.since, region, base)
-        if not q.claimed:
-            raise DataError("claim_open", "The claimed gain is missing.", 400)
-        return claims.check_return(syms[0], q.claimed, q.months, q.since, region, base)
+        r = _check_claim(q, region, base)
+        cid = pages.save(_claim_form(q, region, base, r), r)
+        return {"id": cid, "path": f"/c/{cid}"}
+
+    return await run(work)
+
+
+@app.get("/api/claim/saved/{cid}")
+async def claim_saved(cid: str, lang: str = "en"):
+    def work():
+        row = pages.load(cid)
+        return {"form": row["form"], "title": pages.sentence(row["form"], i18n.pick(lang)), "hits": row["hits"]}
+
+    return await run(work)
+
+
+@app.get("/api/claims")
+async def claims_list(lang: str = "en", order: Literal["hits", "new"] = "hits", limit: int = Query(10, ge=1, le=100)):
+    return {"claims": await run(pages.listing, i18n.pick(lang), order, limit)}
+
+
+class ClaimImage(BaseModel):
+    mime: Literal["image/jpeg", "image/png", "image/webp"]
+    data: str = Field(min_length=100, max_length=1_400_000, pattern=r"^[A-Za-z0-9+/=]+$")
+
+
+MAGIC = {"image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG", "image/webp": b"RIFF"}
+
+
+@app.post("/api/claim/image")
+async def claim_image(q: ClaimImage):
+    """Sentences found in a screenshot. The picture goes to the language model and is not stored here."""
+    import base64
+    import binascii
+
+    try:
+        ok = base64.b64decode(q.data[:64], validate=True).startswith(MAGIC[q.mime])
+    except binascii.Error:
+        ok = False
+    if not ok:
+        raise DataError("bad_image", "This file is not a readable picture.", 400)
+    if not qa_chain.model_ready():
+        raise DataError("no_model", "Reading pictures needs a language model, and none is set up.", 503)
+
+    def work():
+        try:
+            text, _ = qa_chain.gemini(claims.IMAGE_SYSTEM, "Copy out the claims.", claims.IMAGE_SCHEMA, image=(q.mime, q.data))
+            return {"claims": claims.from_image(text)}
+        except (qa_chain.ModelError, json.JSONDecodeError, AttributeError, TypeError) as e:
+            raise DataError("model_busy", "The language model did not answer. Try again shortly.", 502) from e
 
     return await run(work)
 
@@ -480,11 +648,72 @@ async def daily_get(d: Optional[str] = None):
 class GameIn(BaseModel):
     d: str
     holds: list[int] = Field(max_length=40)
+    duel: Optional[str] = Field(None, max_length=20)
 
 
 @app.post("/api/daily/finish")
 async def daily_finish(q: GameIn):
-    return await run(daily.finish, q.d, q.holds)
+    return await run(daily.finish, q.d, q.holds, q.duel)
+
+
+@app.get("/api/daily/duel/{gid}")
+async def duel_get(gid: str):
+    return await run(daily.duel, gid)
+
+
+@app.get("/api/daily/duel/{gid}/replies")
+async def duel_replies(gid: str):
+    return await run(daily.replies, gid)
+
+
+# --------------------------------------------------------------------------- teacher mode
+Who = Field(pattern="^[a-f0-9]{32}$")
+Code = Field(min_length=6, max_length=12)
+
+
+class ClassNew(BaseModel):
+    charts: int = Field(3, ge=1, le=5)
+
+
+class ClassJoin(BaseModel):
+    code: str = Code
+    nick: str = Field(min_length=2, max_length=40)
+    who: str = Who
+
+
+class ClassGame(ClassJoin):
+    n: int = Field(ge=1, le=5)
+    holds: list[int] = Field(max_length=40)
+
+
+@app.post("/api/class")
+async def class_new(q: ClassNew):
+    return await run(classroom.create, q.charts)
+
+
+@app.post("/api/class/join")
+async def class_join(q: ClassJoin):
+    return await run(classroom.join, q.code, q.nick, q.who)
+
+
+@app.post("/api/class/finish")
+async def class_finish(q: ClassGame):
+    return await run(classroom.finish, q.code, q.nick, q.who, q.n, q.holds)
+
+
+@app.get("/api/class/{code}/play/{n}")
+async def class_play(code: str, n: int):
+    return await run(classroom.play, code, n)
+
+
+@app.get("/api/class/{code}")
+async def class_board(code: str, x_class_key: str = Header("")):
+    return await run(classroom.board, code, x_class_key)
+
+
+@app.delete("/api/class/{code}")
+async def class_remove(code: str, x_class_key: str = Header("")):
+    return {"deleted": await run(classroom.remove, code, x_class_key)}
 
 
 class DecisionIn(BaseModel):
@@ -720,9 +949,34 @@ async def alerts_delete(aid: str, x_owner: str = Owner):
     return {"deleted": await run(alerts.remove, x_owner, aid)}
 
 
+class ReminderIn(BaseModel):
+    kind: Literal["decision", "daily", "filing"]
+    ref: str = Field("", max_length=20)
+    due: Optional[str] = Field(None, pattern=r"^\d{4}-\d\d-\d\d$")
+    hour: Optional[int] = Field(None, ge=0, le=23)
+    offset: int = Field(0, ge=-900, le=900)
+    lang: str = "en"
+    push: Optional[dict] = None
+
+
+@app.get("/api/reminders")
+async def reminders_get(x_owner: str = Owner):
+    return {"reminders": await run(reminders.listing, x_owner)}
+
+
+@app.post("/api/reminders")
+async def reminders_add(q: ReminderIn, x_owner: str = Owner):
+    return await run(reminders.add, x_owner, q.kind, q.ref, q.due, q.hour, q.offset, q.lang, q.push)
+
+
+@app.delete("/api/reminders/{rid}")
+async def reminders_delete(rid: str, x_owner: str = Owner):
+    return {"deleted": await run(reminders.remove, x_owner, rid)}
+
+
 @app.get("/api/cron/alerts")
 async def cron(x_cron_key: str = Header("")):
     key = os.getenv("CRON_KEY", "")
     if not key or not hmac.compare_digest(key.encode(), x_cron_key.encode()):
         raise DataError("forbidden", "Wrong or missing cron key.", 403)
-    return await run(alerts.check)
+    return {**await run(alerts.check), "reminders": await run(reminders.check)}

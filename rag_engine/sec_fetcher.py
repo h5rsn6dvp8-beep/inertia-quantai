@@ -117,6 +117,16 @@ def _annual(ticker: str, count: int) -> list[dict]:
     return out
 
 
+def latest_annual(ticker: str) -> dict:
+    """Number and date of the newest annual report, without downloading it."""
+    t, cik, name = find_company(ticker)
+    recent = _get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json").json()["filings"]["recent"]
+    for i, form in enumerate(recent["form"]):
+        if form in ANNUAL_FORMS and recent["primaryDocument"][i]:
+            return {"ticker": t, "company_name": name, "form_type": form, "filing_date": recent["filingDate"][i], "accession_no": recent["accessionNumber"][i]}
+    raise FilingError("no_annual_report", f"No 10-K, 20-F or 40-F found for {t}.")
+
+
 def fetch_latest_annual_report(ticker: str) -> dict:
     return _annual(ticker, 1)[0]
 

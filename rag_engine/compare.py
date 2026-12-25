@@ -110,3 +110,13 @@ def compare_reports(ticker: str, lang: str = "en", client: httpx.Client | None =
     out["explained"] = any("note" in x for x in out["added"] + out["removed"])
     # Without sentences from a configured model the call probably failed: ask again next time.
     return CACHE.set(key, out) if out["explained"] or not model_ready() else out
+
+
+def forget(ticker: str) -> None:
+    """A newer report is out: drop the comparison kept for a day."""
+    from engine.i18n import LANGS as CODES
+
+    t = ticker.strip().upper()
+    CACHE.drop(("diff", t))
+    for c in CODES:
+        CACHE.drop(("diff", t, c))

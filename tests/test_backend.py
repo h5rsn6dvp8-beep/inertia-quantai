@@ -245,7 +245,7 @@ def test_vapid_keys_are_stable_and_valid():
 
 def test_cron_needs_key(api, monkeypatch):
     assert api.get("/api/cron/alerts").status_code == 403
-    monkeypatch.setenv("CRON_KEY", "s3"); assert api.get("/api/cron/alerts", headers={"X-Cron-Key": "s3"}).json() == {"checked": 0, "fired": 0}
+    monkeypatch.setenv("CRON_KEY", "s3"); assert api.get("/api/cron/alerts", headers={"X-Cron-Key": "s3"}).json() == {"checked": 0, "fired": 0, "reminders": {"due": 0, "sent": 0}}
 
 
 def test_rate_limit_and_validation(api):
@@ -394,7 +394,7 @@ def test_daily_chart_is_the_same_for_everyone_and_scored_on_the_server(api, monk
     monkeypatch.setattr(daily, "POOL", ["NVDA", "THYAO.IS", "^GSPC"])
     monkeypatch.setattr(daily, "parse_day", lambda d: __import__("datetime").date(2026, 12, 25))
     monkeypatch.setattr(daily.dt, "date", daily.dt.date)
-    monkeypatch.setattr(daily, "_make", lambda d: {"symbol": "NVDA", "start": "2020-01-01", "end": "2020-07-01", "prices": [100.0] * 90 + [100 * 1.01 ** (i / 10) if i <= 60 else 100 * 1.01**6 * 0.98 ** ((i - 60) / 10) for i in range(121)]})
+    monkeypatch.setattr(daily, "_make", lambda k, d: {"symbol": "NVDA", "start": "2020-01-01", "end": "2020-07-01", "prices": [100.0] * 90 + [100 * 1.01 ** (i / 10) if i <= 60 else 100 * 1.01**6 * 0.98 ** ((i - 60) / 10) for i in range(121)]})
     a, b = api.get("/api/daily").json(), api.get("/api/daily").json()
     assert a == b and "symbol" not in a and len(a["prices"]) == a["shown"] + a["steps"] * a["step"] + 1
     r = api.post("/api/daily/finish", json={"d": a["day"], "holds": [1] * 6 + [0] * 6}).json()
@@ -413,8 +413,8 @@ def test_daily_pick_is_deterministic():
     try:
         daily.POOL = ["NVDA", "THYAO.IS", "^GSPC", "GLD"]
         d = next(dt.date(2027, 1, 1) + dt.timedelta(days=i) for i in range(60) if _ok(daily, dt.date(2027, 1, 1) + dt.timedelta(days=i)))
-        a = daily._make(d)
-        assert a == daily._make(d) and a["prices"][daily.SHOWN] == 100 and len(a["prices"]) == 211
+        a = daily._make(d.isoformat(), d)
+        assert a == daily._make(d.isoformat(), d) and a["prices"][daily.SHOWN] == 100 and len(a["prices"]) == 211
     finally:
         daily.POOL = old
 
@@ -423,7 +423,7 @@ def _ok(daily, d):
     from engine.data import DataError
 
     try:
-        return bool(daily._make(d))
+        return bool(daily._make(d.isoformat(), d))
     except DataError:
         return False
 
@@ -562,3 +562,213 @@ def test_comparison_without_model_sentences_is_not_kept(api, monkeypatch):
     monkeypatch.setattr(compare, "gemini", lambda *a, **k: ('{"notes":[{"n":1,"note":"Une phrase."}]}', {}))
     assert n and compare.compare_reports("NVDA", "fr")["explained"] is True
     data.CACHE.drop(("diff", "NVDA", "fr"))
+
+
+# --------------------------------------------------------------------------- 5.1: claim pages, challenges, classes, reminders
+CLAIM = {"kind": "return", "symbols": ["NVDA"], "claimed": 5, "months": 36, "region": "TR"}
+SUB = {"endpoint": "https://fcm.googleapis.com/fcm/send/abc", "keys": {"p256dh": "x", "auth": "y"}}
+OWN = {"X-Owner": "a" * 32}
+
+
+def test_claim_link_is_stable_counts_and_shows_server_figures(api):
+    a = api.post("/api/claim/link", json={**CLAIM, "verdict": "true", "actual": 99}).json()
+    b = api.post("/api/claim/link", json=CLAIM).json()
+    assert a == b and a["path"] == f"/c/{a['id']}"
+    truth = api.post("/api/claim/check", json=CLAIM).json()
+    from engine import pages
+
+    row = pages.load(a["id"])
+    assert row["hits"] >= 2 and row["result"]["actual"] == truth["actual"] and len(row["result"]["series"]["value"]) <= 140
+    for lang in ("tr", "en", "de", "es", "fr", "pt", "ar"):
+        r = api.get(f"{a['path']}?l={lang}")
+        assert r.status_code == 200 and 'property="og:image"' in r.text and __import__("html").escape(pages.view(row, lang)["verdict"]) in r.text and "{" not in r.text.split("<body>")[1]
+        png = api.get(f"{a['path']}.png?l={lang}")
+        assert png.headers["content-type"] == "image/png" and png.content[:4] == b"\x89PNG"
+    assert 'dir="rtl"' in api.get(f"{a['path']}?l=ar").text
+    s = api.get(f"/api/claim/saved/{a['id']}?lang=tr").json()
+    assert s["form"]["symbols"] == ["NVDA"] and api.post("/api/claim/check", json={k: v for k, v in s["form"].items() if v is not None}).json()["actual"] == truth["actual"]
+
+
+@pytest.mark.parametrize("body", [{"kind": "compare", "symbols": ["GC=F", "^GSPC"], "months": 60}, {"kind": "promise", "rate": 10, "freq": "month", "sure": True}, {"kind": "promise", "rate": 900, "freq": "day"}, {"kind": "strategy", "symbols": ["BTC-USD"], "rule": "rsi", "params": {"buy": 30, "sell": 70}}, {"kind": "strategy", "symbols": ["NVDA"], "rule": "dip", "params": {"drop": 15}, "since": 2020}])
+def test_every_kind_of_claim_has_a_page_and_a_picture(api, body):
+    r = api.post("/api/claim/link", json={**body, "region": "TR"}).json()
+    for lang in ("tr", "de", "ar"):
+        assert api.get(f"{r['path']}?l={lang}").status_code == 200 and len(api.get(f"{r['path']}.png?l={lang}").content) > 5000
+
+
+def test_archive_sitemap_and_missing_pages(api):
+    cid = api.post("/api/claim/link", json=CLAIM).json()["id"]
+    assert f"/c/{cid}" in api.get("/claims?l=de").text and f"/c/{cid}" in api.get("/sitemap.xml").text and "Sitemap: http" in api.get("/robots.txt").text
+    assert any(x["id"] == cid for x in api.get("/api/claims?lang=tr").json()["claims"])
+    assert api.get("/c/nothere123").status_code == 404 and api.get("/c/..%2f..%2fx").status_code == 404 and api.get("/d/zzzz").status_code == 404 and api.get("/c/nothere123.png").status_code == 404
+    evil = api.get("/claims?l=en", headers={"host": 'x"><script>alert(1)</script>'}).text
+    assert "<script>" not in evil
+
+
+def test_page_shows_no_typed_text(api):
+    # the link endpoint has no field for the sentence, and symbols are checked against prices
+    r = api.post("/api/claim/link", json={**CLAIM, "symbols": ["<b>x</b>"], "text": "Ahmet is a crook"})
+    assert r.status_code == 400
+    assert "crook" not in api.get(api.post("/api/claim/link", json={**CLAIM, "text": "Ahmet is a crook"}).json()["path"]).text
+
+
+def test_challenge_hides_the_move_until_played(api, monkeypatch):
+    from engine import daily
+
+    monkeypatch.setattr(daily, "parse_day", lambda d: __import__("datetime").date(2026, 12, 26))
+    monkeypatch.setattr(daily, "_make", lambda k, d: {"symbol": "NVDA", "start": "2020-01-01", "end": "2020-07-01", "prices": [100.0 + i / 10 for i in range(211)]})
+    me = api.post("/api/daily/finish", json={"d": "2026-12-26", "holds": [1] * 12}).json()
+    pre = api.get(f"/api/daily/duel/{me['game']}").json()
+    assert set(pre) == {"day", "no", "right", "beat"} and pre["beat"] is False
+    page = api.get(f"/d/{me['game']}?l=tr").text
+    assert "NVDA" not in page and "noindex" in page and str(me["hold_pct"]).replace(".", ",") not in page.split("<body>")[1]
+    assert api.get(f"/d/{me['game']}.png?l=tr").content[:4] == b"\x89PNG"
+    friend = api.post("/api/daily/finish", json={"d": "2026-12-26", "holds": [0] * 12, "duel": me["game"]}).json()
+    assert friend["rival"]["mine_pct"] == me["mine_pct"]
+    got = api.get(f"/api/daily/duel/{me['game']}/replies").json()["replies"]
+    assert len(got) == 1 and got[0]["mine_pct"] == 0
+    assert api.post("/api/daily/finish", json={"d": "2026-12-26", "holds": [0] * 12, "duel": "nope"}).json()["rival"] is None
+
+
+def test_class_same_charts_first_result_counts_and_privacy(api, monkeypatch):
+    from engine import daily
+
+    monkeypatch.setattr(daily, "_make", lambda k, d: {"symbol": "NVDA", "start": "2020-01-01", "end": "2020-07-01", "prices": [100.0 + i * int(k[-1]) / 10 for i in range(211)]})
+    c = api.post("/api/class", json={"charts": 2}).json()
+    A, B = {"code": c["code"].lower(), "nick": "Ayşe 1", "who": "a" * 32}, {"code": c["code"], "nick": "Ayşe 1", "who": "b" * 32}
+    assert api.post("/api/class/join", json=A).json()["done"] == []
+    assert api.post("/api/class/join", json=B).json()["code"] == "nick_taken"
+    assert api.post("/api/class/join", json={**B, "nick": "<script>"}).json()["code"] == "bad_nick"
+    p = api.get(f"/api/class/{c['code']}/play/1").json()
+    assert "symbol" not in p and p["of"] == 2 and api.get(f"/api/class/{c['code']}/play/3").status_code == 400
+    r = api.post("/api/class/finish", json={**A, "n": 1, "holds": [1] * 12}).json()
+    assert r["symbol"] == "NVDA" and r["edge_pct"] < 0
+    api.post("/api/class/finish", json={**A, "n": 1, "holds": [0, 1] * 6})
+    assert api.post("/api/class/finish", json={**B, "n": 1, "holds": [1] * 12}).status_code == 409
+    seen = api.get(f"/api/class/{c['code']}").json()
+    assert "table" not in seen and "answers" not in seen and "Ayşe" not in str(seen)
+    full = api.get(f"/api/class/{c['code']}", headers={"X-Class-Key": c["key"]}).json()
+    assert full["table"][0]["nick"] == "Ayşe 1" and full["table"][0]["edges"]["1"] == r["edge_pct"] and full["summary"]["games"] == 1 and len(full["answers"]) == 2
+    assert api.get(f"/api/class/{c['code']}", headers={"X-Class-Key": "wrong"}).status_code == 403 and api.delete(f"/api/class/{c['code']}").status_code == 403
+    assert api.delete(f"/api/class/{c['code']}", headers={"X-Class-Key": c["key"]}).json() == {"deleted": True} and api.get(f"/api/class/{c['code']}").status_code == 404
+
+
+def test_class_is_deleted_after_thirty_days(api):
+    import time as _t
+    from engine.store import store
+
+    c = api.post("/api/class", json={"charts": 1}).json()
+    store().run("UPDATE classes SET created = ? WHERE code = ?", (_t.time() - 31 * 86400, c["code"]))
+    assert api.get(f"/api/class/{c['code']}").status_code == 404
+    api.post("/api/class", json={"charts": 1})
+    assert not store().run("SELECT 1 FROM classes WHERE code = ?", (c["code"],))[0]
+
+
+def _fresh_reminders():
+    from engine import reminders
+    from engine.store import store
+
+    store().run("DELETE FROM reminders")
+    reminders._touch()
+    return reminders, store()
+
+
+def test_decision_reminder_is_sent_once_and_disappears(api):
+    import datetime as dt
+    rem, db = _fresh_reminders()
+    due = (dt.date.today() + dt.timedelta(days=90)).isoformat()
+    assert api.post("/api/reminders", json={"kind": "decision", "ref": "NVDA", "due": due, "lang": "tr"}, headers=OWN).json()["code"] == "no_push"
+    assert api.post("/api/reminders", json={"kind": "decision", "ref": "NVDA", "due": "2020-01-01", "push": SUB}, headers=OWN).json()["code"] == "bad_day"
+    api.post("/api/reminders", json={"kind": "decision", "ref": "NVDA", "due": due, "lang": "tr", "push": SUB}, headers=OWN)
+    sent = []
+    send = lambda *a: sent.append(a) or "sent"
+    assert rem.check(send)["due"] == 0 and len(api.get("/api/reminders", headers=OWN).json()["reminders"]) == 1
+    db.run("UPDATE reminders SET due = 1"); rem._touch()
+    rem.check(send); rem.check(send)
+    assert len(sent) == 1 and sent[0][1] == "NVDA" and "süresi doldu" in sent[0][2] and sent[0][3] == "/?tab=tab-decisions" and api.get("/api/reminders", headers=OWN).json()["reminders"] == []
+
+
+def test_failed_reminder_is_retried_and_dead_address_removed(api):
+    rem, db = _fresh_reminders()
+    row = lambda i, k: db.run("INSERT INTO reminders (id, owner, kind, ref, due, lang, push, state, created) VALUES (?, ?, ?, 'NVDA', 1, 'en', 'p', NULL, 1)", (i, "a" * 32, k))
+    row("r1", "decision"); rem._touch(); rem.check(lambda *a: "failed")
+    assert db.run("SELECT owner, state FROM reminders WHERE id = 'r1'")[0] == [("a" * 32, "1")]
+    row("r2", "daily"); rem._touch(); rem.check(lambda *a: "gone")
+    left = [r[0] for r in db.run("SELECT id FROM reminders")[0]]
+    assert "r2" not in left or db.run("SELECT due FROM reminders WHERE id='r2'")[0][0][0] > 1
+
+
+def test_daily_reminder_comes_at_the_local_hour_and_moves_on(api):
+    import time as _t
+    rem, db = _fresh_reminders()
+    for off in (-180, 0, 300):
+        r = api.post("/api/reminders", json={"kind": "daily", "hour": 9, "offset": off, "push": SUB}, headers=OWN).json()
+        assert 0 < r["due"] - _t.time() <= 86400 and _t.gmtime(r["due"] - off * 60).tm_hour == 9
+    assert len(rem.listing("a" * 32)) == 1
+    sent = []
+    db.run("UPDATE reminders SET due = ?", (_t.time() - 60,)); rem._touch(); rem.check(lambda *a: sent.append(a) or "sent")
+    assert len(sent) == 1 and 86400 - 120 < rem.listing("a" * 32)[0]["due"] - _t.time() < 86400
+    db.run("UPDATE reminders SET due = ?", (_t.time() - 12 * 3600,)); rem._touch(); rem.check(lambda *a: sent.append(a) or "sent")
+    assert len(sent) == 1  # too late in the day
+
+
+def test_new_annual_report_is_announced_with_the_change(api):
+    rem, db = _fresh_reminders()
+    assert "id" in api.post("/api/reminders", json={"kind": "filing", "ref": "NVDA", "lang": "tr", "push": SUB}, headers=OWN).json()
+    sent = []
+    send = lambda *a: sent.append(a) or "sent"
+    db.run("UPDATE reminders SET due = 1"); rem._touch(); rem.check(send)
+    assert not sent  # same report as before
+    db.run("UPDATE reminders SET due = 1, state = 'older'"); rem._touch(); rem.check(send)
+    assert len(sent) == 1 and "NVDA" in sent[0][1] and "1 yeni paragraf" in sent[0][2] and sent[0][3].endswith("compare=NVDA")
+    db.run("UPDATE reminders SET due = 1"); rem._touch(); rem.check(send)
+    assert len(sent) == 1
+    assert api.post("/api/reminders", json={"kind": "filing", "ref": "THYAO.IS", "push": SUB}, headers=OWN).status_code == 404
+
+
+def test_waiting_reminders_do_not_touch_the_database(api):
+    rem, db = _fresh_reminders()
+    api.post("/api/reminders", json={"kind": "daily", "hour": 9, "push": SUB}, headers=OWN)
+    rem.check()
+    calls, real = [], db.run
+    db.run = lambda *a: calls.append(a) or real(*a)
+    try:
+        for _ in range(20):
+            rem.check()
+    finally:
+        del db.run
+    assert not calls
+
+
+def test_claims_from_a_screenshot(api, monkeypatch):
+    import base64
+    from rag_engine import qa_chain
+
+    pic = {"mime": "image/jpeg", "data": base64.b64encode(b"\xff\xd8\xff" + b"0" * 200).decode()}
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    assert api.post("/api/claim/image", json=pic).json()["code"] == "no_model"
+    monkeypatch.setenv("GOOGLE_API_KEY", "x")
+    seen = {}
+    def fake(system, user, schema=None, client=None, image=None):
+        seen["image"] = image
+        return json.dumps({"claims": ["THYAO 3 yılda 5 kat kazandırdı @borsaguru https://t.me/x +90 532 111 22 33", "THYAO 3 yılda 5 kat kazandırdı", "x", "a" * 900, "100 000 000 TL oldu"]}), {}
+    monkeypatch.setattr(qa_chain, "gemini", fake)
+    r = api.post("/api/claim/image", json=pic).json()["claims"]
+    assert r[0] == "THYAO 3 yılda 5 kat kazandırdı" and r.count(r[0]) == 1 and all(len(x) <= 300 for x in r) and seen["image"][0] == "image/jpeg"
+    assert api.post("/api/claim/image", json={**pic, "mime": "image/png"}).json()["code"] == "bad_image"
+
+
+def test_server_texts_exist_in_every_language():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    keys = set()
+    for f in ("pages", "reminders"):
+        keys |= {m.split("|")[1] for m in re.findall(r"""["']([^"'|\n]*\|[^"'|\n]*\|[^"'|\n]*)["']""", (root / "engine" / f"{f}.py").read_text(encoding="utf-8"))}
+    keys = {k for k in keys if re.search(r"[a-z]{3}", k)}
+    assert len(keys) > 50
+    for lang in ("es", "fr", "pt", "ar"):
+        pack = json.loads((root / "lang" / f"{lang}.json").read_text(encoding="utf-8"))
+        missing = [k for k in keys if k not in pack and k not in ("RSI", "Bitcoin", "Ethereum", "Nasdaq")]
+        assert not missing, (lang, missing)

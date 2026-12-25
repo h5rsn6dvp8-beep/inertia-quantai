@@ -1,7 +1,18 @@
-# Inertia Quant 5.0
+# Inertia Quant 5.1
 
 Paranın gerçekte ne yaptığını gösterir: enflasyondan sonra, kendi para biriminde, kendi dilinde.
 Türkçe, İngilizce, Almanca, İspanyolca, Fransızca, Portekizce, Arapça · 28 ülke.
+
+## 5.1 ile gelenler
+
+- **İddia linkleri ve arşiv:** her iddianın kendi sayfası (`/c/...`), link önizleme görseli ve herkese açık arşivi (`/claims`) var. Yazılan cümle yayımlanmaz, yalnızca ölçülen iddia görünür.
+- **Ekran görüntüsünden iddia okuma:** görüntü Google'ın dil modeline gönderilir, sunucuda saklanmaz. `GOOGLE_API_KEY` ister. Telefona yüklenmiş sitede Android'in paylaş menüsünden de gelir.
+- **Bildirimler:** kararın süresi dolunca, yeni günün grafiğinde, takip edilen ABD şirketi yeni yıllık rapor verince.
+- **Meydan okuma ve öğretmen modu:** aynı gizli grafiği arkadaşınla ya da sınıfınla oyna. Sınıflar 30 gün sonra silinir.
+- **Vergi ve masraf sonrası gerçek kazanç:** hazır oranlar Türkiye için, Aralık 2026'da kontrol edildi (`v51` bölümünde `TAX_TR`). Oranlar değişince elle güncellenmeli.
+
+Bildirimler sunucu uyanıkken gönderilir. Ücretsiz planda sunucu uyuyorsa geç gelir; tam saatinde gelsin istersen `CRON_KEY` tanımla ve bir zamanlayıcıdan `/api/cron/alerts` adresini çağır.
+Kendi alan adını kullanıyorsan `PUBLIC_URL=https://adresin` ekle; linkler o adresle oluşur.
 
 ## 5.0 ile gelenler
 
@@ -50,7 +61,7 @@ Tarayıcıda http://localhost:8000 aç. `.env` içindeki her ayar isteğe bağl�
 3. Servise bir **Volume** ekle, bağlama yolu `/data` olsun.
 4. **Variables** bölümüne `DATA_DIR=/data`, `GOOGLE_API_KEY` ve `SEC_CONTACT_EMAIL` ekle.
 5. **Settings > Networking** altında **Generate Domain** de.
-6. `https://adresin/api/health` içinde `"version":"5.0.0"` yazmalı.
+6. `https://adresin/api/health` içinde `"version":"5.1.0"` yazmalı.
 
 Volume takılıysa alarmlar ve eşitleme yedekleri yeniden başlatmada silinmez, `DATABASE_URL` gerekmez.
 
@@ -68,7 +79,7 @@ Volume takılıysa alarmlar ve eşitleme yedekleri yeniden başlatmada silinmez,
 | `CRON_KEY` | Sunucu uyurken alarmların çalışması | Alarmlar yalnızca sunucu uyanıkken çalışır |
 
 4. Sunucu uyurken de alarm istiyorsan `CRON_KEY` tanımla ve bir zamanlayıcıdan `/api/cron/alerts` adresini `X-Cron-Key` başlığıyla çağır. Railway'de gerekmez: bekleyen alarm varken sunucu fiyat sorduğu için uyanık kalır.
-5. `https://siten/api/health` adresine bak. `"version":"5.0.0"` görmelisin; görmüyorsan hâlâ eski sürüm çalışıyordur.
+5. `https://siten/api/health` adresine bak. `"version":"5.1.0"` görmelisin; görmüyorsan hâlâ eski sürüm çalışıyordur.
 
 Render'ın ücretsiz planında sunucu 15 dakika boş kalınca uyur ve diski silinir.
 
@@ -103,6 +114,8 @@ Testler ağ kullanmaz. Benchmark gerçek modeli ölçer ve `GOOGLE_API_KEY` iste
 - `server.py` API ve sayfa sunumu
 - `engine/data.py` fiyat, kur, enflasyon, ülkeler · `engine/quant.py` hesaplar · `engine/alerts.py` alarmlar · `engine/store.py` kayıt
 - `engine/claims.py` iddia · `engine/daily.py` oyun · `engine/decisions.py` karar karnesi · `engine/track.py` sinyal kaydı
+- `engine/pages.py` iddia sayfaları, arşiv, önizleme · `engine/reminders.py` bildirimler · `engine/classroom.py` öğretmen modu · `engine/i18n.py` sunucunun yazdığı metinler
+- `fonts/` önizleme görselinin yazı tipleri (SIL Open Font License)
 - `clients/inertia_client.py` Python istemcisi
 - `rag_engine/` SEC raporlarını indirme, bölme, arama, yanıtlama, denetleme
 - `index.html`, `lang/`, `sw.js` arayüz
