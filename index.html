@@ -2852,7 +2852,7 @@
         }
         function runClaim(text) {
             const t = (text || $("clText").value).trim(); if (t.length < 4) { $("clText").focus(); return; } $("clText").value = t; loadedTabs["tab-claim"] = true;
-            job("tab-claim", async live => { $("clOut").hidden = true; const mk = maskPay(t), p = await api("/api/claim/read", { text: mk.text, region: G.region }, 60000); if (!live()) return; if (p.kind === "salary" && p.before && mk.top) { p.before *= mk.top / 1e6; p.after *= mk.top / 1e6; } clFill(p); $("clEdit").open = false; try { await clCheck(live, t); } catch (e) { if (live()) $("clEdit").open = true; throw e; } }, () => runClaim());
+            job("tab-claim", async live => { $("clOut").hidden = true; const mk = maskPay(t), p = await api("/api/claim/read", { text: mk.text, region: G.region }, 60000); if (!live()) return; if (p.kind === "salary" && p.before && mk.top) { p.before *= mk.top / 1e9; p.after *= mk.top / 1e9; } clFill(p); $("clEdit").open = false; try { await clCheck(live, t); } catch (e) { if (live()) $("clEdit").open = true; throw e; } }, () => runClaim());
         }
         const recheckClaim = () => job("tab-claim", live => clCheck(live, $("clText").value.trim()), recheckClaim);
         async function clCheck(live, t) { const body = clBody(), d = await api("/api/claim/check", body, 120000); if (!live()) return; state.claim = { d, t, body, pay: body.kind === "salary" ? payOf() : null }; $("clLink").hidden = true; renderers.claim = paintClaim; paintClaim(); }
@@ -3120,7 +3120,7 @@
         function maskPay(t) {
             if (!isPay(t) || /garanti|guarant/i.test(t)) return { text: t, top: 0 };
             const g = flatNum(t), out = payAmounts(g); if (!out.length) return { text: t, top: 0 };
-            const top = Math.max(...out.map(x => x.v)); let s = g; [...out].reverse().forEach(x => { s = s.slice(0, x.at) + Math.round(x.v / top * 1e6) + " " + s.slice(x.end); }); return { text: s, top };
+            const top = Math.max(...out.map(x => x.v)); let s = g; [...out].reverse().forEach(x => { s = s.slice(0, x.at) + Math.round(x.v / top * 1e9) + " " + s.slice(x.end); }); return { text: s, top };
         }
 
         /* ---------- who gave the tip: kept on this device only ---------- */
