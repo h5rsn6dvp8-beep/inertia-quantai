@@ -3132,6 +3132,10 @@
         function paintTelegram() { const n = state.health && state.health.telegram, e = $("homeTg"); e.hidden = !n || typeof n !== "string"; if (!e.hidden) { e.href = `https://t.me/${encodeURIComponent(n)}`; e.textContent = L("Telegram'da sor|Ask on Telegram|Auf Telegram fragen"); } }
         function countVisit() { const last = store.get("iq_seen", ""); if (last !== today()) { count("visit", ...(last ? [] : ["first"]), `lang:${currentLang}`); store.set("iq_seen", today()); } }
 
+        // Two ways to say the same thing: typing in one empties the other, so the form never shows a raise that is not used.
+        ["clOld", "clNew"].forEach(i => $(i).addEventListener("input", () => { $("clRaise").value = ""; }));
+        $("clRaise").addEventListener("input", () => { $("clOld").value = $("clNew").value = ""; });
+
         /* =====================================================================
            STRATEGY LAB
            ===================================================================== */
