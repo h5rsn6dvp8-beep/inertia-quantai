@@ -48,6 +48,10 @@ class TTLCache:
             hit = self._d.get(key)
             return hit[1] if hit else None
 
+    def drop(self, key):
+        with self._lock:
+            self._d.pop(key, None)
+
     def set(self, key, value):
         with self._lock:
             self._d[key] = (time.time(), value)
@@ -348,9 +352,78 @@ def annual_inflation(region: str) -> dict[int, float]:
         return CACHE.stale(key) or {}
 
 
-def price_level(index: pd.DatetimeIndex, cpi: dict[int, float], current: Optional[float] = None):
-    """Cumulative price level on each date. Years without official data use `current`
-    if given, otherwise the last published rate. Returns (levels, estimated_years)."""
+# Eurostat publishes monthly consumer prices by category for these countries (dataset prc_hicp_minr, 2025 = 100).
+EUROSTAT = {"TR", "DE", "FR", "ES", "IT", "NL", "PT", "CH", "PL", "SE"}
+EUROSTAT_URL = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_minr"
+BASKET = ["CP01", "CP041", "CP045", "CP0722", "CP073", "CP11", "CP03", "CP05", "CP06", "CP08", "CP09", "CP10", "CP02", "CP12", "CP13"]
+
+
+def _eurostat(geo: str, unit: str, codes: list[str], extra: dict) -> dict[str, dict[str, float]]:
+    """{category: {month: value}} from a JSON-stat reply."""
+    r = httpx.get(EUROSTAT_URL, params=[("format", "JSON"), ("lang", "EN"), ("geo", geo), ("unit", unit), *extra.items(), *[("coicop18", c) for c in codes]], timeout=20.0)
+    r.raise_for_status()
+    j = r.json()
+    cat, months = j["dimension"]["coicop18"]["category"]["index"], j["dimension"]["time"]["category"]["index"]
+    out: dict[str, dict[str, float]] = {}
+    for c, i in cat.items():
+        for m, k in months.items():
+            v = j["value"].get(str(i * len(months) + k))
+            if v is not None:
+                out.setdefault(c, {})[m] = float(v)
+    return out
+
+
+def monthly_prices(region: str) -> Optional[pd.Series]:
+    """Official consumer price index by month (month-end dates), or None where Eurostat has no data."""
+    if region not in EUROSTAT:
+        return None
+    key = ("hicp", region)
+    hit = CACHE.get(key, 43200)
+    if hit is not None:
+        return hit if len(hit) else None
+    try:
+        m = _eurostat(region, "I25", ["TOTAL"], {"sinceTimePeriod": "2000-01"})["TOTAL"]
+        s = pd.Series({pd.Period(k, "M").end_time.normalize(): v for k, v in m.items()}).sort_index()
+        return CACHE.set(key, s[s > 0])
+    except Exception:
+        old = CACHE.stale(key)
+        CACHE.set(key, old if old is not None else pd.Series(dtype=float))
+        return old if old is not None and len(old) else None
+
+
+def category_inflation(region: str) -> dict:
+    """Latest yearly price change by spending category (%), with the month it refers to."""
+    key = ("basket", region)
+    hit = CACHE.get(key, 43200)
+    if hit is not None:
+        return hit
+    if region in EUROSTAT:
+        try:
+            d = _eurostat(region, "RCH_A", ["TOTAL", *BASKET], {"lastTimePeriod": "3"})
+            month = max(d["TOTAL"])
+            rates = {c: d[c][month] for c in ["TOTAL", *BASKET] if month in d.get(c, {})}
+            if len(rates) > 8:
+                return CACHE.set(key, {"region": region, "source": "eurostat", "month": month, "total": rates.pop("TOTAL"), "rates": rates})
+        except Exception:
+            if CACHE.stale(key):
+                return CACHE.stale(key)
+    cpi = annual_inflation(region)
+    return {"region": region, "source": "worldbank" if cpi else None, "month": str(max(cpi)) if cpi else None, "total": round(cpi[max(cpi)], 1) if cpi else None, "rates": {}}
+
+
+def price_level(index: pd.DatetimeIndex, cpi: dict[int, float], current: Optional[float] = None, monthly: Optional[pd.Series] = None):
+    """Cumulative price level on each date. Returns (levels, estimated_years).
+
+    With a monthly index the level follows it; only the weeks after its last month are extended,
+    at `current` or at the last published yearly rate. Otherwise annual rates are spread evenly."""
+    if monthly is not None and len(monthly) > 13 and monthly.index[0] <= index[0]:
+        last, year = monthly.index[-1], monthly.iloc[-1] / monthly.iloc[-13] - 1
+        rate = year if current is None else current / 100
+        log = np.log(monthly.to_numpy())
+        days = monthly.index.to_numpy().astype("datetime64[D]").astype(float)
+        x = index.to_numpy().astype("datetime64[D]").astype(float)
+        y = np.interp(x, days, log) + np.maximum(x - days[-1], 0) / 365.25 * np.log1p(rate)
+        return pd.Series(np.exp(y - y[0]), index=index), ([index[-1].year] if (index[-1] - last).days > 75 else [])
     years = sorted(set(index.year))
     last = max(cpi) if cpi else None
     rate, est = {}, []
@@ -372,6 +445,25 @@ def price_level(index: pd.DatetimeIndex, cpi: dict[int, float], current: Optiona
         out.append(level)
         prev = d
     return pd.Series(np.exp(out), index=index), est
+
+
+def home_prices(index: pd.DatetimeIndex, region: str, current: Optional[float] = None) -> dict:
+    """Price level for a set of dates plus what the reader needs to judge it."""
+    m = monthly_prices(region)
+    cpi = annual_inflation(region) if m is None else {}
+    level, est = price_level(index, cpi, current, m)
+    if level is None:
+        return {"level": None, "by_year": {}, "estimated": [], "source": None, "until": None}
+    by = {}
+    for y in sorted(set(index.year)):
+        if m is not None:
+            now = m[m.index.year == y]
+            before = m[m.index.year == y - 1]
+            if len(now) and len(before):
+                by[str(y)] = round(float(now.iloc[-1] / before.iloc[-1] - 1) * 100, 1)
+        else:
+            by[str(y)] = round(cpi.get(y, current if current is not None else cpi[max(cpi)] if cpi else 0), 1)
+    return {"level": level, "by_year": by, "estimated": est, "source": "eurostat" if m is not None else "worldbank", "until": m.index[-1].strftime("%Y-%m") if m is not None else str(max(cpi)) if cpi else None}
 
 
 def search_symbols(q: str) -> list[dict]:

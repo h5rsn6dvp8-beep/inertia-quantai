@@ -98,18 +98,35 @@ def html_to_text(raw: str) -> str:
     return "\n".join(lines)
 
 
-def fetch_latest_annual_report(ticker: str) -> dict:
+def _annual(ticker: str, count: int) -> list[dict]:
     t, cik, name = find_company(ticker)
     recent = _get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json").json()["filings"]["recent"]
+    out: list[dict] = []
     for i, form in enumerate(recent["form"]):
-        if form in ANNUAL_FORMS and recent["primaryDocument"][i]:
+        if form in ANNUAL_FORMS and recent["primaryDocument"][i] and (not out or form == out[0]["form_type"]):
             acc = recent["accessionNumber"][i]
             url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/{recent['primaryDocument'][i]}"
             text = html_to_text(_get(url, 60).text)
             if len(text) < 5000:
                 raise FilingError("empty_filing", f"The {form} of {t} contains no readable text.")
-            return {"ticker": t, "company_name": name, "form_type": form, "filing_date": recent["filingDate"][i], "accession_no": acc, "source_url": url, "content": text}
-    raise FilingError("no_annual_report", f"No 10-K, 20-F or 40-F found for {t}.")
+            out.append({"ticker": t, "company_name": name, "form_type": form, "filing_date": recent["filingDate"][i], "accession_no": acc, "source_url": url, "content": text})
+            if len(out) == count:
+                break
+    if not out:
+        raise FilingError("no_annual_report", f"No 10-K, 20-F or 40-F found for {t}.")
+    return out
+
+
+def fetch_latest_annual_report(ticker: str) -> dict:
+    return _annual(ticker, 1)[0]
+
+
+def fetch_two_annual_reports(ticker: str) -> tuple[dict, dict]:
+    """(this year, last year), both on the same form."""
+    docs = _annual(ticker, 2)
+    if len(docs) < 2:
+        raise FilingError("no_previous_report", "Only one annual report could be found for this company.")
+    return docs[0], docs[1]
 
 
 fetch_latest_10k = fetch_latest_annual_report  # name used by app.py
