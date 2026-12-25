@@ -2852,7 +2852,7 @@
         }
         function runClaim(text) {
             const t = (text || $("clText").value).trim(); if (t.length < 4) { $("clText").focus(); return; } $("clText").value = t; loadedTabs["tab-claim"] = true;
-            job("tab-claim", async live => { $("clOut").hidden = true; const mk = maskPay(t), p = await api("/api/claim/read", { text: mk.text, region: G.region }, 60000); if (!live()) return; if (p.kind === "salary" && p.before && mk.top) { p.before *= mk.top / 1e6; p.after *= mk.top / 1e6; } clFill(p); $("clEdit").open = false; try { await clCheck(live, t); } catch (e) { if (live()) $("clEdit").open = true; throw e; } }, () => runClaim());
+            job("tab-claim", async live => { $("clOut").hidden = true; const mk = maskPay(t), p = await api("/api/claim/read", { text: mk.text, region: G.region }, 60000); if (!live()) return; if (p.kind === "salary" && p.before && mk.top) { p.before *= mk.top / 1e9; p.after *= mk.top / 1e9; } clFill(p); $("clEdit").open = false; try { await clCheck(live, t); } catch (e) { if (live()) $("clEdit").open = true; throw e; } }, () => runClaim());
         }
         const recheckClaim = () => job("tab-claim", live => clCheck(live, $("clText").value.trim()), recheckClaim);
         async function clCheck(live, t) { const body = clBody(), d = await api("/api/claim/check", body, 120000); if (!live()) return; state.claim = { d, t, body, pay: body.kind === "salary" ? payOf() : null }; $("clLink").hidden = true; renderers.claim = paintClaim; paintClaim(); }
@@ -2883,7 +2883,7 @@
         function startClaim() { if (!$("clText").value.trim()) $("clText").value = claimExamples()[0]; runClaim(); loadArchive(); }
         const renderClaimEx = () => { $("clEx").innerHTML = claimExamples().map(q => `<button class="link" data-claim="${esc(q)}">${esc(q)}</button>`).join(""); };
         /* A question typed on the home page that is really somebody's claim goes to the checker. */
-        const isClaim = q => { const t = q.toLowerCase(); if (PAY_RX.test(q) && /\d/.test(q) && !/ne olur|what if|biriktir|save|spare/.test(t)) return true; if (/alsayd|yatırsayd|would i|what if|hätte ich|si hubiera|si j'avais|se eu tivesse|ne olur|\?\s*$/.test(t) && !/garanti|guarant|doğru mu|is it true|stimmt|es verdad|est-ce vrai|é verdade/.test(t)) return false; return /(%|yüzde|percent|prozent|por ciento|pour cent)\s*\d|\d\s*(%|percent|prozent|kat\b|x\b|times|fold|fach|veces|fois|vezes)|doubl|ikiye katla|verdoppel|duplic/.test(t) && /kazand|art(tı|ırdı|ar)|yüksel|getir|garanti|guarant|made|gained|returned|rose|grew|earn|gebracht|gestiegen|verdien|gan[óa]|subi[óo]|gagn|rapport|multipli|rendeu|ganhou|doubl|katla|verdoppel|duplic|ارتفع|ربح|مضمون/.test(t); };
+        const isClaim = q => { const t = q.toLowerCase(); if (isPay(q) && /\d/.test(q) && !/ne olur|what if|biriktir|save|spare/.test(t)) return true; if (/alsayd|yatırsayd|would i|what if|hätte ich|si hubiera|si j'avais|se eu tivesse|ne olur|\?\s*$/.test(t) && !/garanti|guarant|doğru mu|is it true|stimmt|es verdad|est-ce vrai|é verdade/.test(t)) return false; return /(%|yüzde|percent|prozent|por ciento|pour cent)\s*\d|\d\s*(%|percent|prozent|kat\b|x\b|times|fold|fach|veces|fois|vezes)|doubl|ikiye katla|verdoppel|duplic/.test(t) && /kazand|art(tı|ırdı|ar)|yüksel|getir|garanti|guarant|made|gained|returned|rose|grew|earn|gebracht|gestiegen|verdien|gan[óa]|subi[óo]|gagn|rapport|multipli|rendeu|ganhou|doubl|katla|verdoppel|duplic|ارتفع|ربح|مضمون/.test(t); };
 
         /* =====================================================================
            CHART OF THE DAY
@@ -3105,12 +3105,22 @@
         }
         /* What a person earns must not travel in the text either: amounts are read here, on the device. */
         const PAY_RX = /maaş|\bzam(m[ıi]\S*|[ıi]|la|l[ıi])?(?![\wçğıöşü])|ücretim|salar(y|io|ié)|\bwages?\b|\bpay ?(rise|raise)|\braise\b|\bmy pay\b|gehalt|\blohn|\bsueldo|salaire|augmentation|salário|\baumento\b|راتب/i;
+        const EARN_RX = /(alıyor|kazanıyor)(um|dum|duk|uz)(?![a-zçğıöşü])|\bi (earn(ed)?|made|make|was (earning|making|paid)|used to (earn|make|get))\b|verdien(e|te|t)\b|\b(gano|ganaba|cobro|cobraba)\b|\bje (gagne|gagnais|touche|touchais)\b|\b(ganho|ganhava)\b|أتقاضى|أكسب/i;
+        function payAmounts(g) {
+            const val = s => { const v = s.replace(/[.,]+$/, ""); return /^\d{1,3}([.,]\d{3})+$/.test(v) ? +v.replace(/[.,]/g, "") : v.includes(",") && v.includes(".") ? +(v.lastIndexOf(",") > v.lastIndexOf(".") ? v.replace(/\./g, "").replace(",", ".") : v.replace(/,/g, "")) : +v.replace(",", "."); };
+            const rx = /(^|[^\w.,%])(\d[\d.,]*)(?:\s*(?:(bin(?!dir[ie])(?:['’]?[a-zçğıöşü]{1,8})?(?![a-zçğıöşü])|k\b|mil\b|mille\b|thousand|tausend|ألف|آلاف)|(milyon[a-zçğıöşü]*|million\w*|mill[oó]n\w*|milh(?:ão|ões)|مليون)))?/gi, all = []; let m;
+            while ((m = rx.exec(g))) { const raw = m[2].replace(/[.,]+$/, ""), at = m.index + m[1].length, big = !!(m[3] || m[4]), end = big ? m.index + m[0].length : at + raw.length, v = val(raw) * (m[3] ? 1e3 : m[4] ? 1e6 : 1); if (v < 20 || /^\s*(%|percent|prozent|por c|pour c|yıl|sene|ay\b|ayda|year|month|jahr|monat|año|mes|ans?\b|mois|ano|mês|hafta|week|gün|day|سن|شهر)/i.test(g.slice(end)) || /(%|yüzde)\s*$/i.test(g.slice(0, at))) continue; all.push({ at, end, v, big, yr: !big && /^(19|20)\d\d$/.test(raw) }); }
+            let out = all.filter(x => !x.yr); const big = out.filter(x => x.big), r = all.length === 2 ? all[1].v / all[0].v : 0;
+            if (all.length === 2 && out.length < 2 && !big.length && !/since|beri|seit|desde|depuis|منذ/i.test(g) && r > .05 && r < 20) out = all;
+            if (big.length === 1 && out.length === 2) out.forEach(x => { if (!x.big && x.v < 1000 && big[0].v >= 1000 && big[0].v < 1e6) x.v *= 1000; });
+            return out;
+        }
+        const flatNum = t => t.replace(/(\d)[ \u00a0\u202f](?=\d{3}(?!\d))/g, "$1");
+        const isPay = t => PAY_RX.test(t) || (EARN_RX.test(t) && payAmounts(flatNum(t)).length > 1);
         function maskPay(t) {
-            if (!PAY_RX.test(t) || /garanti|guarant/i.test(t)) return { text: t, top: 0 };
-            const g = t.replace(/(\d)[ \u00a0\u202f](?=\d{3}(?!\d))/g, "$1"), val = (s, m) => { let v = s.replace(/[.,]+$/, ""); v = /^\d{1,3}([.,]\d{3})+$/.test(v) ? +v.replace(/[.,]/g, "") : v.includes(",") && v.includes(".") ? +(v.lastIndexOf(",") > v.lastIndexOf(".") ? v.replace(/\./g, "").replace(",", ".") : v.replace(/,/g, "")) : +v.replace(",", "."); return v * (m ? 1000 : 1); };
-            const rx = /(^|[^\w.,%])(\d[\d.,]*)(\s*(?:bin(?![a-zçğıöşü])|k\b|mil\b|mille\b|thousand|tausend|ألف|آلاف))?/gi, out = []; let m;
-            while ((m = rx.exec(g))) { const raw = m[2].replace(/[.,]+$/, ""), at = m.index + m[1].length, end = m[3] ? m.index + m[0].length : at + raw.length, after = g.slice(end), v = val(raw, m[3]); if (v < 20 || (!m[3] && /^(19|20)\d\d$/.test(raw)) || /^\s*(%|percent|prozent|por c|pour c|yıl|sene|ay\b|ayda|year|month|jahr|monat|año|mes|ans?\b|mois|ano|mês|hafta|week|gün|day|سن|شهر)/i.test(after) || /(%|yüzde)\s*$/i.test(g.slice(0, at))) continue; out.push({ at, end, v }); }
-            if (!out.length) return { text: t, top: 0 }; const top = Math.max(...out.map(x => x.v)); let s = g; [...out].reverse().forEach(x => { s = s.slice(0, x.at) + Math.round(x.v / top * 1e6) + s.slice(x.end); }); return { text: s, top };
+            if (!isPay(t) || /garanti|guarant/i.test(t)) return { text: t, top: 0 };
+            const g = flatNum(t), out = payAmounts(g); if (!out.length) return { text: t, top: 0 };
+            const top = Math.max(...out.map(x => x.v)); let s = g; [...out].reverse().forEach(x => { s = s.slice(0, x.at) + Math.round(x.v / top * 1e9) + " " + s.slice(x.end); }); return { text: s, top };
         }
 
         /* ---------- who gave the tip: kept on this device only ---------- */

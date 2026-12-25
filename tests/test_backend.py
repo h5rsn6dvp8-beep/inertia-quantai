@@ -897,3 +897,19 @@ def test_counter_keeps_only_known_totals(api, monkeypatch):
 def test_tracked_tip_counts_like_a_purchase(api):
     q = lambda k: api.post("/api/decisions/evaluate", json={"items": [{"id": "a", "symbol": "NVDA", "date": "2025-06-02", "kind": k, "months": 6}], "region": "US"}).json()["rows"][0]["effect_pct"]
     assert q("watch") == q("buy") == -q("pass")
+
+
+@pytest.mark.parametrize("text,ratio", [
+    ("Maaşım geçen yıl 40 bindi şimdi 60 bin", 1.5), ("Maaşım 40 binden 60 bine çıktı 2 yılda", 1.5), ("Maaşım 40'tan 60 bine çıktı", 1.5),
+    ("Geçen yıl 40 bin alıyordum, şimdi 60 bin", 1.5), ("2 zam aldım, maaşım 40 binden 60 bine çıktı", 1.5), ("My salary went from 2000 to 2200 in 2 years", 1.1),
+    ("I used to earn 50k 3 years ago, now 60k", 1.2), ("Antes ganaba 1500 euros, ahora 1800", 1.2), ("Maaşım 2023'te 20 bindi şimdi 45 bin", 2.25)])
+def test_pay_amounts_are_read_as_people_write_them(text, ratio):
+    from engine.claims import read_claim
+    r = read_claim(text, "TR")
+    assert r["kind"] == "salary" and abs(r["claimed"] - ratio) < 0.001
+
+
+def test_misread_pay_amounts_leave_the_form_empty():
+    from engine.claims import read_claim
+    r = read_claim("Maaşım geçen yıl 40 liraydı şimdi 60000", "TR")
+    assert r["claimed"] is None and r["before"] is None
