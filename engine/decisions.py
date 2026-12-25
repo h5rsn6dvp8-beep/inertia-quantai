@@ -30,7 +30,7 @@ def evaluate(items: list[dict], region: str, base: str) -> dict:
             z = min(s.index.searchsorted(due, side="right") - 1, len(s) - 1)
             move = float(s.iloc[z] / s.iloc[a] - 1) * 100
             mk = px[index] if index in px.columns else None
-            sign = 1 if i["kind"] == "buy" else -1
+            sign = 1 if i["kind"] in ("buy", "watch") else -1
             part = s.iloc[a : z + 1]
             rows.append({"id": i["id"], "start": s.index[a].strftime("%Y-%m-%d"), "until": s.index[z].strftime("%Y-%m-%d"), "due": due.strftime("%Y-%m-%d"), "ripe": bool(s.index[-1] >= due), "days": int((s.index[z] - s.index[a]).days),
                          "price": float(f"{s.iloc[a]:.8g}"), "price_end": float(f"{s.iloc[z]:.8g}"), "move_pct": round(move, 2), "effect_pct": round(sign * move, 2),

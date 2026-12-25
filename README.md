@@ -1,7 +1,29 @@
-# Inertia Quant 5.1
+# Inertia Quant 5.2
 
-Paranın gerçekte ne yaptığını gösterir: enflasyondan sonra, kendi para biriminde, kendi dilinde.
+**Parayla ilgili duyduğun şey doğru mu? Yapıştır, öğren.**
+
+Cevabı gerçek fiyatlar ve resmî enflasyon verir, yapay zekâ değil.
 Türkçe, İngilizce, Almanca, İspanyolca, Fransızca, Portekizce, Arapça · 28 ülke.
+
+## 5.2 ile gelenler
+
+- **Tek cümlelik ana sayfa:** açılışta tek kutu var; diğer araçlar altında kapalı durur ve menüden de açılır.
+- **Maaş iddiası:** "Maaşım 2 yılda %60 arttı" ya da "geçen yıl 40 bin alıyordum, şimdi 60 bin". Maaş tutarı cihazdan çıkmaz, sunucuya yalnızca zammın oranı gider. Eurostat dışındaki ülkelerde (ABD dahil) enflasyon yıllıktır ve son dönem tahminle tamamlanır.
+- **Telegram botu:** iddia sohbet içinde sınanır, gruplarda da çalışır. Kurulumu aşağıda.
+- **Kaynak Karnesi:** tavsiyeyi kimin verdiğini yaz, süresi dolunca kaçı tuttu gör. Kaynak adları cihazda kalır.
+- **Kullanım sayacı:** kişisel veri tutmadan günlük toplamlar, `/stats` sayfasında.
+
+### Telegram botunu aç
+
+1. Telegram'da **@BotFather**'a yaz: `/newbot`. Bota bir ad ver, sana bir token gönderir.
+2. Tokeni sunucunun **Variables** bölümüne `TELEGRAM_BOT_TOKEN` adıyla ekle. Token şifredir: GitHub'a koyma, kimseye gönderme.
+3. Sunucu yeniden başlayınca bağlantıyı kendisi kurar. `/api/health` içinde `"telegram":"botunun_adı"` görünür, ana sayfada "Telegram'da sor" düğmesi çıkar.
+
+Tokeni tek bir sunucuya ekle; iki sunucuda olursa bot son açılana bağlanır. Sunucu uyuyorsa ilk yanıt gecikir. Mesajlar saklanmaz; cümle anlaşılmazsa veya görsel gelirse Google'ın dil modeline sorulur.
+
+### Kullanım sayısını gör
+
+**Variables** bölümüne `STATS_KEY` adıyla uzun ve rastgele bir metin ekle, sonra `https://adresin/stats` sayfasını açıp aynı metni yaz. Ad, IP adresi veya çerez tutulmaz; "Ziyaret" bir cihazın o gün siteyi açmasıdır.
 
 ## 5.1 ile gelenler
 
@@ -61,7 +83,7 @@ Tarayıcıda http://localhost:8000 aç. `.env` içindeki her ayar isteğe bağl�
 3. Servise bir **Volume** ekle, bağlama yolu `/data` olsun.
 4. **Variables** bölümüne `DATA_DIR=/data`, `GOOGLE_API_KEY` ve `SEC_CONTACT_EMAIL` ekle.
 5. **Settings > Networking** altında **Generate Domain** de.
-6. `https://adresin/api/health` içinde `"version":"5.1.0"` yazmalı.
+6. `https://adresin/api/health` içinde `"version":"5.2.0"` yazmalı.
 
 Volume takılıysa alarmlar ve eşitleme yedekleri yeniden başlatmada silinmez, `DATABASE_URL` gerekmez.
 
@@ -76,10 +98,12 @@ Volume takılıysa alarmlar ve eşitleme yedekleri yeniden başlatmada silinmez,
 | `SEC_CONTACT_EMAIL` | SEC'in istediği gerçek iletişim adresi | SEC istekleri reddedebilir |
 | `GOOGLE_API_KEY` | Raporlardan yazılı yanıt, soruları daha iyi anlama | İlgili rapor bölümleri aynen gösterilir |
 | `DATABASE_URL` | Alarm ve eşitleme verisi için PostgreSQL | Diski silinen sunucularda bu veriler kaybolur |
+| `TELEGRAM_BOT_TOKEN` | Telegram botu | Bot kapalı kalır |
+| `STATS_KEY` | `/stats` sayfasının anahtarı | Sayfa sayı göstermez |
 | `CRON_KEY` | Sunucu uyurken alarmların çalışması | Alarmlar yalnızca sunucu uyanıkken çalışır |
 
 4. Sunucu uyurken de alarm istiyorsan `CRON_KEY` tanımla ve bir zamanlayıcıdan `/api/cron/alerts` adresini `X-Cron-Key` başlığıyla çağır. Railway'de gerekmez: bekleyen alarm varken sunucu fiyat sorduğu için uyanık kalır.
-5. `https://siten/api/health` adresine bak. `"version":"5.1.0"` görmelisin; görmüyorsan hâlâ eski sürüm çalışıyordur.
+5. `https://siten/api/health` adresine bak. `"version":"5.2.0"` görmelisin; görmüyorsan hâlâ eski sürüm çalışıyordur.
 
 Render'ın ücretsiz planında sunucu 15 dakika boş kalınca uyur ve diski silinir.
 
@@ -114,7 +138,7 @@ Testler ağ kullanmaz. Benchmark gerçek modeli ölçer ve `GOOGLE_API_KEY` iste
 - `server.py` API ve sayfa sunumu
 - `engine/data.py` fiyat, kur, enflasyon, ülkeler · `engine/quant.py` hesaplar · `engine/alerts.py` alarmlar · `engine/store.py` kayıt
 - `engine/claims.py` iddia · `engine/daily.py` oyun · `engine/decisions.py` karar karnesi · `engine/track.py` sinyal kaydı
-- `engine/pages.py` iddia sayfaları, arşiv, önizleme · `engine/reminders.py` bildirimler · `engine/classroom.py` öğretmen modu · `engine/i18n.py` sunucunun yazdığı metinler
+- `engine/pages.py` iddia sayfaları, arşiv, önizleme · `engine/reminders.py` bildirimler · `engine/classroom.py` öğretmen modu · `engine/telegram.py` bot · `engine/usage.py` sayaç · `engine/i18n.py` sunucunun yazdığı metinler
 - `fonts/` önizleme görselinin yazı tipleri (SIL Open Font License)
 - `clients/inertia_client.py` Python istemcisi
 - `rag_engine/` SEC raporlarını indirme, bölme, arama, yanıtlama, denetleme

@@ -764,7 +764,7 @@ def test_server_texts_exist_in_every_language():
 
     root = Path(__file__).resolve().parent.parent
     keys = set()
-    for f in ("pages", "reminders"):
+    for f in ("pages", "reminders", "telegram"):
         keys |= {m.split("|")[1] for m in re.findall(r"""["']([^"'|\n]*\|[^"'|\n]*\|[^"'|\n]*)["']""", (root / "engine" / f"{f}.py").read_text(encoding="utf-8"))}
     keys = {k for k in keys if re.search(r"[a-z]{3}", k)}
     assert len(keys) > 50
@@ -772,3 +772,128 @@ def test_server_texts_exist_in_every_language():
         pack = json.loads((root / "lang" / f"{lang}.json").read_text(encoding="utf-8"))
         missing = [k for k in keys if k not in pack and k not in ("RSI", "Bitcoin", "Ethereum", "Nasdaq")]
         assert not missing, (lang, missing)
+
+
+# --------------------------------------------------------------------------- 5.2: pay, telegram, counter
+@pytest.mark.parametrize("text,ratio,months", [
+    ("Maaşım 2 yılda 30.000'den 55.000'e çıktı", 55 / 30, 24), ("Maaşıma %40 zam geldi", 1.4, 12), ("maaşım şu an 45.000 geçen yıl 30.000 idi", 1.5, 12), ("My salary went from $60,000 to $66,000 in 2 years", 1.1, 24), ("I earn 70k now, my salary was 60k 3 years ago", 70 / 60, 36),
+    ("My wages were cut 10% last year", 0.9, 12), ("Mein Gehalt ist in 3 Jahren von 3.000 € auf 3.400 € gestiegen", 34 / 30, 36), ("Mi sueldo pasó de 1.500 a 1.700 en 3 años", 17 / 15, 36), ("Mon salaire est passé de 2 000 € à 2 200 € en 2 ans", 1.1, 24), ("Meu salário subiu 8% em 2 anos", 1.08, 24), ("راتبي ارتفع من 5000 إلى 6000 خلال 3 سنوات", 1.2, 36)])
+def test_pay_sentences_in_seven_languages(text, ratio, months):
+    from engine.claims import read_claim
+
+    r = read_claim(text, "TR")
+    assert r["kind"] == "salary" and abs(r["claimed"] - ratio) < 0.002 and r["months"] == months
+
+
+def test_pay_is_compared_with_official_prices_and_no_amount_is_kept(api):
+    r = api.post("/api/claim/check", json={"kind": "salary", "claimed": 1.5, "months": 24, "region": "DE"}).json()
+    assert abs(r["real_pct"] - (1.5 / r["prices"] - 1) * 100) < 0.1 and r["verdict"] == "ahead" and r["source"] == "eurostat"
+    assert api.post("/api/claim/check", json={"kind": "salary", "claimed": 1.0, "months": 60, "region": "DE"}).json()["verdict"] == "behind"
+    assert api.post("/api/claim/check", json={"kind": "salary", "claimed": round(r["prices"], 4), "months": 24, "region": "DE"}).json()["verdict"] == "even"
+    assert api.post("/api/claim/check", json={"kind": "salary", "months": 24, "region": "DE"}).json()["code"] == "claim_open"
+    p = api.post("/api/claim/link", json={"kind": "salary", "claimed": 1.5, "months": 24, "region": "DE"}).json()["path"]
+    for lang in ("tr", "ar", "fr"):
+        assert api.get(f"{p}?l={lang}").status_code == 200 and api.get(f"{p}.png?l={lang}").content[:4] == b"\x89PNG"
+
+
+def test_pay_text_never_reaches_the_language_model(api, monkeypatch):
+    from rag_engine import qa_chain
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "x")
+    monkeypatch.setattr(qa_chain, "gemini", lambda *a, **k: (_ for _ in ()).throw(AssertionError("sent")))
+    assert api.post("/api/claim/read", json={"text": "Maaşım çok düşük kaldı bu yıl", "region": "TR"}).json()["kind"] == "salary"
+
+
+def _tg(text=None, chat="private", n=[0], **kw):
+    n[0] += 1
+    m = {"message_id": n[0], "chat": {"id": 1000 + n[0], "type": chat}, "from": {"id": 5, "language_code": "tr"}, **({"text": text} if text is not None else {}), **kw}
+    return {"update_id": 9000 + n[0], "message": m}
+
+
+@pytest.fixture
+def bot(api, monkeypatch):
+    import server
+    from engine import telegram
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("PUBLIC_URL", "https://example.org")
+    monkeypatch.setitem(telegram._me, "name", "InertiaBot")
+    sent = []
+    send = lambda method, data, files=None: sent.append((method, data, files)) or {"message_id": 1}
+    run = lambda u, **k: telegram.handle(u, server._bot_check, send=send, **k)
+    return run, sent
+
+
+def test_bot_answers_a_claim_with_picture_and_link(bot, api):
+    run, sent = bot
+    assert run(_tg("Arkadaşlar günaydın!\nNVDA 3 yılda 5 kat kazandırdı\nKaçırmayın")) == "answer"
+    method, d, files = sent[-1]
+    assert method == "sendPhoto" and files["photo"][1][:4] == b"\x89PNG" and "NVDA 3 yılda 5× kazandırdı" in d["caption"] and len(d["caption"]) <= 1024
+    url = json.loads(d["reply_markup"])["inline_keyboard"][0][0]["url"]
+    assert url.startswith("https://example.org/?tab=tab-claim&f=") and "region=TR" in url
+    before = len(api.get("/api/claims?limit=100").json()["claims"])
+    run(_tg("Ayda %10 garanti kazanç"))
+    assert "Tehlike işareti" in sent[-1][1]["caption"] and "lisansı" in sent[-1][1]["caption"]
+    run(_tg("Maaşım 2 yılda 30.000'den 45.000'e çıktı"))
+    assert "Maaş" in sent[-1][1]["caption"] and "45.000" not in sent[-1][1]["caption"]
+    assert len(api.get("/api/claims?limit=100").json()["claims"]) == before  # nothing is published by asking the bot
+
+
+def test_bot_in_groups_speaks_only_when_called(bot):
+    run, sent = bot
+    claim = "NVDA 3 yılda 5 kat kazandırdı"
+    assert run(_tg(claim, "supergroup")) == "skip" and not sent
+    assert run(_tg("/denetle", "supergroup", reply_to_message={"message_id": 1, "text": claim})) == "answer"
+    assert run(_tg("/check@OtherBot", "group", reply_to_message={"message_id": 1, "text": claim})) == "skip"
+    assert run(_tg("@InertiaBot doğru mu?", "group", reply_to_message={"message_id": 1, "text": claim})) == "answer"
+    assert run(_tg("/başka", "group")) == "skip"
+
+
+def test_bot_commands_pictures_repeats_and_flood(bot):
+    run, sent = bot
+    assert run(_tg("/start")) == "start" and "Merhaba" in sent[-1][1]["text"] and "\\n" not in sent[-1][1]["text"]
+    u = _tg("/ulke DE")
+    assert run(u) == "set" and run(u) == "skip"  # Telegram may deliver twice
+    assert run(_tg("Nasılsın bugün?")) == "none"
+    u = _tg(photo=[{"file_id": "a", "file_size": 900}])
+    assert run(u, read_image=lambda raw: ["selam", "NVDA 3 yılda 5 kat kazandırdı"], fetch=lambda i: b"x") == "answer"
+    assert run(_tg("YOKBOYLE.XX 3 yılda 5 kat kazandırdı")) == "nodata"
+    got = [run({**_tg("Nasılsın bugün?"), "message": {**_tg("Nasılsın bugün?")["message"], "chat": {"id": 77, "type": "private"}}}) for _ in range(12)]
+    assert got[0] == "none" and got[-1] == "skip"
+    from engine.i18n import LANGS, T
+    from engine import telegram
+    assert all("{" not in T(telegram.HELLO, l, a="", b="", c="", r="") for l in LANGS)
+
+
+def test_webhook_needs_the_secret_and_never_shows_the_token(api, monkeypatch, caplog):
+    from engine import telegram
+
+    assert api.post("/api/telegram", json={}).status_code == 403
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    assert api.post("/api/telegram", json={}, headers={"X-Telegram-Bot-Api-Secret-Token": "x"}).status_code == 403
+    assert api.post("/api/telegram", json={"update_id": 1}, headers={"X-Telegram-Bot-Api-Secret-Token": telegram.secret()}).json() == {"ok": True}
+    monkeypatch.setattr(telegram.httpx, "post", lambda *a, **k: (_ for _ in ()).throw(telegram.httpx.ConnectError("https://api.telegram.org/bot123:abc")))
+    assert telegram.call("getMe", {}) == {} and "123:abc" not in caplog.text and "123:abc" not in telegram.secret()
+
+
+def test_counter_keeps_only_known_totals(api, monkeypatch):
+    from engine import usage
+    from engine.store import store
+
+    store().run("DELETE FROM usage")
+    usage._buf.clear()
+    api.post("/api/usage", json={"e": ["visit", "open:tab-claim", "open:tab-claim", "ahmet@example.com", "open:<script>"]})
+    assert not store().run("SELECT 1 FROM usage")[0]  # waits in memory
+    monkeypatch.delenv("STATS_KEY", raising=False)
+    assert api.get("/api/usage").json()["code"] == "no_stats_key"
+    monkeypatch.setenv("STATS_KEY", "k1")
+    assert api.get("/api/usage", headers={"X-Stats-Key": "k2"}).status_code == 403
+    r = api.get("/api/usage", headers={"X-Stats-Key": "k1"}).json()["total"]
+    assert r == {"open:tab-claim": 2, "visit": 1}
+    api.post("/api/usage", json={"e": ["visit"]})
+    assert api.get("/api/usage", headers={"X-Stats-Key": "k1"}).json()["total"]["visit"] == 2 and api.get("/stats").status_code == 200
+
+
+def test_tracked_tip_counts_like_a_purchase(api):
+    q = lambda k: api.post("/api/decisions/evaluate", json={"items": [{"id": "a", "symbol": "NVDA", "date": "2025-06-02", "kind": k, "months": 6}], "region": "US"}).json()["rows"][0]["effect_pct"]
+    assert q("watch") == q("buy") == -q("pass")

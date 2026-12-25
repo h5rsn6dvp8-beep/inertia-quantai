@@ -43,6 +43,12 @@ _BEATS = re.compile(r"beat|outperform|better than|more than|yen(?:er|di|iyor)|ge
 _LOSS = re.compile(r"kaybettir|düştü|değer kaybet|\blost\b|fell|dropped|verloren|gefallen|perdió|cayó|perdu|chuté|perdeu|caiu|خسر|هبط", re.I)
 _MA = re.compile(r"golden cross|altın kesişim|altın haç|hareketli ortalama|moving average|gleitend|media móvil|moyenne mobile|média móvel|متوسط متحرك|\bsma\b|\bema\b", re.I)
 _DIP = re.compile(r"düş(?:ünce|tüğünde|tükçe|üşte)\s+al|dipten al|buy(?:ing)? the dip|dip buy|kaufe? den dip|compra(?:r)? la caída|acheter la baisse|comprar na queda", re.I)
+# Pay: "my salary went from 30,000 to 45,000 in 2 years". Read by rules only, never by the language model.
+_PAY = re.compile(r"maaş|\bzam(?:m[ıi]\w*|[ıi]|la|l[ıi])?\b|\bücretim|salar(?:y|io|ié)|\bwages?\b|\bpay ?(?:rise|raise|check|cheque)|\b(?:pay )?raise\b|\bmy pay\b|gehalt|\blohn|\bsueldo|\bnómina\b|salaire|augmentation|salário|\baumento\b|راتب|أجر(?:ي|ة)?\b", re.I)
+_PAY_CUT = re.compile(r"düştü|kesildi|azal|\bcut\b|fell|dropped|reduced|gekürzt|gesunken|bajó|bajaron|recort|baissé|réduit|caiu|reduz|انخفض|خُفض", re.I)
+_NOW = re.compile(r"şimdi|şu an|bugün|artık|\bnow\b|today|jetzt|heute|ahora|hoy|maintenant|aujourd|agora|hoje|الآن|اليوم", re.I)
+_PAST = re.compile(r"önce|geçen|eskiden|before|\bago\b|used to|last year|früher|vorher|letzt|antes|\bhace\b|pasado|avant|il y a|dernier|atrás|passado|قبل|سابق", re.I)
+_AMOUNT = re.compile(r"(?<![\w.,])[$€£₺]?(\d[\d.,]*)\s*(bin\b|k\b|mil\b|mille\b|thousand|tausend|ألف|آلاف)?", re.I)
 KNOWN = [
     (re.compile(r"bitcoin|\bbtc\b|بيتكوين", re.I), "BTC-USD"), (re.compile(r"ethereum|\beth\b", re.I), "ETH-USD"), (re.compile(r"s&p ?500|\bsp ?500\b|\bspx\b", re.I), "^GSPC"), (re.compile(r"nasdaq", re.I), "^IXIC"),
     (re.compile(r"\bbist\b(?: ?100)?|borsa istanbul", re.I), "XU100.IS"), (re.compile(r"(?<!M)\bdax\b", re.I), "^GDAXI"), (re.compile(r"nikkei", re.I), "^N225"), (re.compile(r"ftse", re.I), "^FTSE"),
@@ -158,6 +164,8 @@ def read_claim(text: str, region: str) -> dict:
     elif _DIP.search(t):
         out.update(kind="strategy", rule="dip", params={"drop": min(60, max(2, pct[0])) if pct else 10})
         pct = pct[1:]
+    if _PAY.search(t) and out["kind"] == "return" and not re.search(r"garanti|guarant", t, re.I):
+        return _salary(t, out, pct)
     out["symbols"] = _symbols(t, region)
     if out["kind"] == "strategy":
         if out["claimed"] is None and pct:
@@ -170,6 +178,28 @@ def read_claim(text: str, region: str) -> dict:
         out["claimed"] = round(1 + (-pct[0] if out["loss"] else pct[0]) / 100, 6)
     if out["claimed"] is None and len(out["symbols"]) > 1:
         out["kind"] = "compare"
+    return out
+
+
+def _salary(t: str, out: dict, pct: list[float]) -> dict:
+    rest = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "", t)
+    for rx in (_PCT, _SPAN):
+        rest = rx.sub(lambda m: " " * len(m.group(0)), rest)
+    if out["since"]:
+        rest = re.sub(rf"\b{out['since']}\b", "    ", rest)
+    money = [(m.start(), _num(m.group(1)) * (1000 if m.group(2) else 1)) for m in _AMOUNT.finditer(rest)]
+    money = [x for x in money if x[1] >= 20][:2]
+    out.update(kind="salary", before=None, after=None, claimed=None, loss=False)
+    if len(money) == 2:
+        (at, a), (bt, b) = money
+        now, past = _NOW.search(rest), _PAST.search(rest, at)
+        if now and past and now.start() < bt and now.start() < past.start():
+            a, b = b, a  # "now I get 45,000, last year it was 30,000"
+        out.update(before=a, after=b, claimed=round(b / a, 6))
+    elif pct:
+        out["claimed"] = round(1 + (-pct[0] if _PAY_CUT.search(t) else pct[0]) / 100, 6)
+    if not out["since"] and not out["months"]:
+        out["months"] = 12.0
     return out
 
 
@@ -325,6 +355,24 @@ def check_compare(a: str, b: str, months: Optional[float], since: Optional[int],
             "windows": None if share is None else {"share": round(share, 1), "since": px.index[0].strftime("%Y-%m-%d"), "independent": round((px.index[-1] - px.index[0]).days / days, 1)},
             "worst_dd": [round(float((w[c] / w[c].cummax() - 1).min()) * 100, 1) for c in (a, b)],
             "series": {"dates": [w.index[i].strftime("%Y-%m-%d") for i in keep], "value": [round(float(w[a].iloc[i] / w[a].iloc[0]), 4) for i in keep], "claimed": [round(float(w[b].iloc[i] / w[b].iloc[0]), 4) for i in keep]}}
+
+
+def check_salary(claimed: float, months: Optional[float], since: Optional[int], region: str) -> dict:
+    """Pay against official prices. Works on the ratio alone, so the amounts never have to leave the visitor's device."""
+    end = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    start = pd.Timestamp(year=int(since), month=1, day=1) if since else end - pd.Timedelta(days=round((months or 12) * 30.4375))
+    if (end - start).days < 80:
+        raise DataError("bad_period", "Choose a longer period.", 400)
+    if start.year < 2001:
+        raise DataError("too_young", "Price history starts later than the claim.", 404, since="2001-01-01")
+    index = pd.date_range(start, end, freq="7D")
+    cost = home_prices(index if index[-1] == end else index.append(pd.DatetimeIndex([end])), region)
+    if cost["level"] is None:
+        raise DataError("no_inflation", "No official inflation for this country.", 404)
+    prices = float(cost["level"].iloc[-1] / cost["level"].iloc[0])
+    real = claimed / prices - 1
+    return {"kind": "salary", "region": region, "start": start.strftime("%Y-%m-%d"), "end": end.strftime("%Y-%m-%d"), "claimed": round(claimed, 4), "prices": round(prices, 4), "real_pct": round(real * 100, 1), "short_pct": round((prices / claimed - 1) * 100, 1),
+            "verdict": "ahead" if real >= 0.01 else "behind" if real <= -0.01 else "even", "source": cost["source"], "until": cost["until"], "estimated": cost["estimated"]}
 
 
 PER_YEAR = {"day": 252, "week": 52, "month": 12, "year": 1}

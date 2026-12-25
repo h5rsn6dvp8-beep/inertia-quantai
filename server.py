@@ -1,4 +1,4 @@
-"""INERTIA QUANT 5.1 - API server.
+"""INERTIA QUANT 5.2 - API server.
 
 Run:  uvicorn server:app --host 0.0.0.0 --port 8000
 Settings (all optional) are documented in .env.example.
@@ -33,13 +33,13 @@ try:
 except ImportError:
     pass
 
-from engine import alerts, claims, classroom, daily, data, decisions, i18n, pages, quant, reminders, track
+from engine import alerts, claims, classroom, daily, data, decisions, i18n, pages, quant, reminders, telegram, track, usage
 from engine.data import DataError, aligned_prices, clean_symbols
 from engine.store import store
 from rag_engine import compare, qa_chain, sec_fetcher
 from rag_engine.parser_chunker import drop_upload, index_filing, save_upload
 
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("inertia")
 
@@ -55,6 +55,10 @@ async def alert_loop():
             await asyncio.to_thread(reminders.check)
         except Exception:
             log.exception("reminder check failed")
+        try:
+            await asyncio.to_thread(usage.flush)
+        except Exception:
+            log.exception("usage not saved")
 
 
 async def track_loop():
@@ -69,10 +73,14 @@ async def track_loop():
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    tasks = [asyncio.create_task(alert_loop()), asyncio.create_task(track_loop())]
+    tasks = [asyncio.create_task(alert_loop()), asyncio.create_task(track_loop()), asyncio.create_task(asyncio.to_thread(telegram.register))]
     yield
     for t in tasks:
         t.cancel()
+    try:
+        await asyncio.to_thread(usage.flush)
+    except Exception:
+        log.exception("usage not saved")
 
 
 app = FastAPI(title="INERTIA QUANT", version=VERSION, lifespan=lifespan)
@@ -81,7 +89,7 @@ app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in os.getenv("
 
 # --------------------------------------------------------------------------- limits & errors
 _HITS: dict[str, deque] = defaultdict(deque)
-LIMITS = {"/api/sec-ai": 12, "/api/report": 12, "/api/claim": 30, "/api/plan": 15, "/api/vault": 20, "/api/alerts": 30, "/api/reminders": 30, "/api/class": 90, "/c/": 90, "/d/": 60}
+LIMITS = {"/api/sec-ai": 12, "/api/report": 12, "/api/claim": 30, "/api/plan": 15, "/api/vault": 20, "/api/alerts": 30, "/api/reminders": 30, "/api/class": 90, "/api/telegram": 600, "/api/usage": 60, "/c/": 90, "/d/": 60}
 
 
 # Railway reports the visitor in X-Real-IP. Other hosts: the last X-Forwarded-For hop, unless CLIENT_IP_HEADER names one.
@@ -241,6 +249,11 @@ async def archive_html(req: Request, l: Optional[str] = None):
     return HTMLResponse(await run(pages.archive_page, page_lang(req, l), origin(req)), headers=HTML_HEAD)
 
 
+@app.get("/stats", include_in_schema=False)
+async def stats_page():
+    return FileResponse(ROOT / "stats.html", headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+
+
 @app.get("/robots.txt", include_in_schema=False)
 async def robots(req: Request):
     return Response(f"User-agent: *\nDisallow: /api/\nDisallow: /d/\nSitemap: {origin(req)}/sitemap.xml\n", media_type="text/plain")
@@ -276,7 +289,7 @@ async def health():
     except Exception as e:
         log.error("storage unavailable: %s", type(e).__name__)
         storage = "unavailable"
-    return {"ok": True, "version": VERSION, "storage": storage, "language_model": qa_chain.model_ready(), "sec_contact": bool(os.getenv("SEC_CONTACT_EMAIL")), "cron": bool(os.getenv("CRON_KEY"))}
+    return {"ok": True, "version": VERSION, "storage": storage, "language_model": qa_chain.model_ready(), "sec_contact": bool(os.getenv("SEC_CONTACT_EMAIL")), "cron": bool(os.getenv("CRON_KEY")), "telegram": telegram._me["name"] if telegram.token() else ""}
 
 
 # --------------------------------------------------------------------------- markets
@@ -506,6 +519,8 @@ async def claim_read(q: ClaimText):
 
     def work():
         base = claims.read_claim(q.text, region)
+        if base["kind"] == "salary":
+            return {**base, "reader": "rules"}  # what somebody earns is not sent to a language model
         clear = base["kind"] == "promise" and base["rate"] or base["symbols"] and (base["kind"] == "strategy" or base["kind"] == "compare" and len(base["symbols"]) > 1 or base["claimed"] and (base["months"] or base["since"]))
         reader = "rules"
         if not clear and qa_chain.model_ready():
@@ -522,7 +537,7 @@ async def claim_read(q: ClaimText):
 
 
 class ClaimIn(BaseModel):
-    kind: Literal["return", "compare", "promise", "strategy"]
+    kind: Literal["return", "compare", "promise", "strategy", "salary"]
     symbols: list[str] = Field(default_factory=list, max_length=2)
     claimed: Optional[float] = Field(None, gt=0, le=1e7)
     months: Optional[float] = Field(None, gt=0, le=480)
@@ -541,6 +556,10 @@ def _check_claim(q: ClaimIn, region: str, base: str) -> dict:
         if not q.rate:
             raise DataError("claim_open", "The promised rate is missing.", 400)
         return claims.check_promise(q.rate, q.freq, q.sure, region, base)
+    if q.kind == "salary":
+        if not q.claimed:
+            raise DataError("claim_open", "The raise is missing.", 400)
+        return claims.check_salary(q.claimed, q.months, q.since, region)
     syms = clean_symbols(q.symbols, 2)
     if q.kind == "strategy":
         p = {"rsi": {"buy": 30, "sell": 70}, "ma": {"fast": 50, "slow": 200}, "dip": {"drop": 10}}[q.rule]
@@ -562,16 +581,17 @@ async def claim_check(q: ClaimIn):
     region = q.region.upper() if q.region.upper() in data.REGIONS else "US"
     base = base_ccy(q.base) or data.REGIONS[region][0]
 
+    usage.add(f"claim:{q.kind}")
     return await run(_check_claim, q, region, base)
 
 
 def _claim_form(q: ClaimIn, region: str, base: str, result: dict) -> dict:
     """The claim without anything the visitor typed, always in the same order, so equal claims share a page."""
-    f = {"kind": q.kind, "region": region, "base": base, "symbols": [] if q.kind == "promise" else result.get("symbols") or [result["symbol"]]}
+    f = {"kind": q.kind, "region": region, "base": base, "symbols": [] if q.kind in ("promise", "salary") else result.get("symbols") or [result["symbol"]]}
     if q.kind == "promise":
         return {**f, "rate": round(q.rate, 3), "freq": q.freq, "sure": q.sure}
-    f.update({"since": q.since, "months": None if q.since else round(q.months or (60 if q.kind == "compare" else 120), 1)})
-    if q.kind == "return":
+    f.update({"since": q.since, "months": None if q.since else round(q.months or {"compare": 60, "salary": 12}.get(q.kind, 120), 1)})
+    if q.kind in ("return", "salary"):
         f["claimed"] = round(q.claimed, 3)
     if q.kind == "strategy":
         f.update(rule=q.rule, params=result["params"], claimed=round(q.claimed, 3) if q.claimed else None)
@@ -587,6 +607,7 @@ async def claim_link(q: ClaimIn):
     def work():
         r = _check_claim(q, region, base)
         cid = pages.save(_claim_form(q, region, base, r), r)
+        usage.add("link")
         return {"id": cid, "path": f"/c/{cid}"}
 
     return await run(work)
@@ -632,6 +653,7 @@ async def claim_image(q: ClaimImage):
     def work():
         try:
             text, _ = qa_chain.gemini(claims.IMAGE_SYSTEM, "Copy out the claims.", claims.IMAGE_SCHEMA, image=(q.mime, q.data))
+            usage.add("image")
             return {"claims": claims.from_image(text)}
         except (qa_chain.ModelError, json.JSONDecodeError, AttributeError, TypeError) as e:
             raise DataError("model_busy", "The language model did not answer. Try again shortly.", 502) from e
@@ -720,7 +742,7 @@ class DecisionIn(BaseModel):
     id: str = Field(max_length=40)
     symbol: str = Field(max_length=20)
     date: str = Field(pattern=r"^\d{4}-\d\d-\d\d$")
-    kind: Literal["buy", "sell", "pass"]
+    kind: Literal["buy", "sell", "pass", "watch"]
     months: int = Field(6, ge=1, le=60)
 
 
@@ -947,6 +969,76 @@ async def alerts_add(q: AlertIn, x_owner: str = Owner):
 @app.delete("/api/alerts/{aid}")
 async def alerts_delete(aid: str, x_owner: str = Owner):
     return {"deleted": await run(alerts.remove, x_owner, aid)}
+
+
+# --------------------------------------------------------------------------- telegram, usage counter
+def _bot_check(form: dict, region: str) -> tuple[dict, dict]:
+    base = data.REGIONS[region][0]
+    q = ClaimIn(**{k: v for k, v in form.items() if k in ClaimIn.model_fields and v is not None}, region=region)
+    r = _check_claim(q, region, base)
+    return _claim_form(q, region, base, r), r
+
+
+def _bot_model(text: str, region: str) -> Optional[dict]:
+    out, _ = qa_chain.gemini(claims.READ_SYSTEM.format(region=region), text, claims.READ_SCHEMA)
+    p = json.loads(out)
+    return None if p.get("kind") == "none" else claims.from_model(p, claims.read_claim(text, region))
+
+
+def _bot_image(raw: bytes) -> list[str]:
+    import base64
+
+    try:
+        out, _ = qa_chain.gemini(claims.IMAGE_SYSTEM, "Copy out the claims.", claims.IMAGE_SCHEMA, image=("image/jpeg", base64.b64encode(raw).decode()))
+        return claims.from_image(out)
+    except (qa_chain.ModelError, json.JSONDecodeError, AttributeError, TypeError) as e:
+        raise DataError("model_busy", "The language model did not answer.", 502) from e
+
+
+_bot_jobs: set = set()
+
+
+@app.post("/api/telegram", include_in_schema=False)
+async def telegram_hook(req: Request, x_telegram_bot_api_secret_token: str = Header("")):
+    """Messages delivered by Telegram. Answered at once and worked on afterwards, otherwise Telegram sends them again."""
+    if not telegram.allowed(x_telegram_bot_api_secret_token):
+        return JSONResponse({"code": "forbidden", "detail": "Forbidden."}, 403)
+    try:
+        update = await req.json()
+    except ValueError:
+        return {"ok": True}
+
+    def work():
+        try:
+            ready = qa_chain.model_ready()
+            telegram.handle(update, _bot_check, _bot_model if ready else None, _bot_image if ready else None)
+        except Exception as e:
+            log.error("telegram update failed: %s", type(e).__name__)
+
+    t = asyncio.create_task(asyncio.to_thread(work))
+    _bot_jobs.add(t)
+    t.add_done_callback(_bot_jobs.discard)
+    return {"ok": True}
+
+
+class UsageIn(BaseModel):
+    e: list[str] = Field(max_length=30)
+
+
+@app.post("/api/usage", include_in_schema=False)
+async def usage_add(q: UsageIn):
+    usage.add(*q.e)
+    return {"ok": True}
+
+
+@app.get("/api/usage", include_in_schema=False)
+async def usage_get(days: int = Query(30, ge=1, le=366), x_stats_key: str = Header("")):
+    key = os.getenv("STATS_KEY", "")
+    if not key:
+        raise DataError("no_stats_key", "Set STATS_KEY on the server to read the counter.", 503)
+    if not hmac.compare_digest(key, x_stats_key):
+        raise DataError("forbidden", "Wrong key.", 403)
+    return await run(usage.report, days)
 
 
 class ReminderIn(BaseModel):

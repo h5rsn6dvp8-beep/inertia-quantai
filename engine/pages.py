@@ -27,7 +27,8 @@ NAMES = {"GC=F": "Altın|Gold|Gold", "SI=F": "Gümüş|Silver|Silber", "CL=F": "
 VERDICT = {
     "true": "İddia tutuyor|The claim holds|Die Behauptung stimmt", "understated": "Az bile söylenmiş|Even understated|Sogar untertrieben", "exaggerated": "Abartılı|Exaggerated|Übertrieben", "false": "Yanlış|False|Falsch",
     "sometimes": "Dönemine göre değişiyor|Depends on the period|Hängt vom Zeitraum ab", "red_flag": "Tehlike işareti|Red flag|Warnsignal", "ask_more": "Kanıt iste|Ask for proof|Verlange Belege", "plausible": "Olağan aralıkta|Within the usual range|Im üblichen Rahmen",
-    "edge": "Şansla açıklanması zor|Hard to explain by luck|Schwer mit Glück zu erklären", "no_edge": "Şanstan ayırt edilemiyor|Cannot be told apart from luck|Nicht von Glück zu unterscheiden", "too_few": "Karar vermek için çok az işlem|Too few trades to judge|Zu wenige Trades für ein Urteil", "never": "Kural hiç işlem açmamış|The rule never traded|Die Regel hat nie gehandelt",
+    "edge": "Şansla açıklanması zor|Hard to explain by luck|Schwer mit Glück zu erklären", "no_edge": "Şanstan ayırt edilemiyor|Cannot be told apart from luck|Nicht von Glück zu unterscheiden", "too_few": "Karar vermek için çok az işlem|Too few trades to judge|Zu wenige Trades für ein Urteil", "ahead": "Maaş enflasyonu geçmiş|Pay beat inflation|Das Gehalt schlug die Inflation", "even": "Enflasyonla başa baş|Level with inflation|Gleichauf mit der Inflation", "behind": "Maaş enflasyonun gerisinde kalmış|Pay fell behind inflation|Das Gehalt blieb hinter der Inflation",
+    "never": "Kural hiç işlem açmamış|The rule never traded|Die Regel hat nie gehandelt",
 }
 FREQ = {"day": "günde|per day|pro Tag", "week": "haftada|per week|pro Woche", "month": "ayda|per month|pro Monat", "year": "yılda|per year|pro Jahr"}
 RULE = {"rsi": "RSI|RSI|RSI", "ma": "Hareketli ortalama kesişimi|Moving average cross|Kreuzung gleitender Durchschnitte", "dip": "Düşünce al|Buy the dip|Rücksetzer kaufen"}
@@ -83,6 +84,9 @@ def sentence(f: dict, lang: str) -> str:
     if k == "promise":
         x = pct(f["rate"], lang, 0 if f["rate"] == round(f["rate"]) else 1)
         return T("{f} {x} garantili getiri|{x} {f}, guaranteed|{x} {f}, garantiert" if f["sure"] else "{f} {x} getiri|{x} {f}|{x} {f}", lang, f=T(FREQ[f["freq"]], lang).capitalize() if lang == "tr" else T(FREQ[f["freq"]], lang), x=x)
+    if k == "salary":
+        up = f["claimed"] >= 1
+        return T("Maaş {n} {x} arttı ({r})|Pay rose {x} {n} ({r})|Das Gehalt stieg {n} um {x} ({r})" if up else "Maaş {n} {x} düştü ({r})|Pay fell {x} {n} ({r})|Das Gehalt sank {n} um {x} ({r})", lang, n=within(f, lang), x=pct(abs(f["claimed"] - 1) * 100, lang), r=f["region"])
     a = name(f["symbols"][0], lang)
     if k == "return":
         return T("{s} {n} {x} kazandırdı|{s} made {x} {n}|{s} brachte {n} {x}" if f["claimed"] >= 1 else "{s} {n} {x} kaybettirdi|{s} lost {x} {n}|{s} verlor {n} {x}", lang, s=a, n=within(f, lang), x=big(f["claimed"], lang) if f["claimed"] >= 1 else pct((1 - f["claimed"]) * 100, lang)).replace("+", "")
@@ -108,6 +112,9 @@ def view(row: dict, lang: str) -> dict:
         facts = [(f"{name(s, lang)} · {T('En sert düşüş|Worst drop|Tiefster Rückgang', lang)}", pct(x, lang, 0, True)) for s, x in zip(f["symbols"], d["worst_dd"])]
         if d.get("windows"):
             facts.insert(0, (T("{x} önde bitiren dönemler|Periods {x} came out ahead|Zeiträume, in denen {x} vorn lag", lang, x=name(f["symbols"][0], lang)), pct(d["windows"]["share"], lang)))
+    elif k == "salary":
+        a, b = (T("Maaş|Pay|Gehalt", lang), gain(f["claimed"], lang)), (T("Fiyatlar|Prices|Preise", lang), gain(d["prices"], lang))
+        facts = [(T("Alım gücü|Buying power|Kaufkraft", lang), pct(d["real_pct"], lang, 1 if abs(d["real_pct"]) < 10 else 0, True)), (T("Başa baş için gereken zam|Raise needed to break even|Nötige Erhöhung zum Ausgleich", lang), pct((d["prices"] - 1) * 100, lang, 0, True))]
     elif k == "promise":
         a = (T("Vaat|Promise|Versprechen", lang), f"{pct(f['rate'], lang, 0 if f['rate'] == round(f['rate']) else 1)}")
         b = (T("Yılda ettiği|Makes per year|Macht im Jahr", lang), "> 10⁹ %" if d["yearly_pct"] is None else pct(d["yearly_pct"], lang, 0, True))
