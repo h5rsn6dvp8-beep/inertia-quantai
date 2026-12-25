@@ -48,7 +48,9 @@ _PAY = re.compile(r"maaş|\bzam(?:m[ıi]\w*|[ıi]|la|l[ıi])?\b|\bücretim|salar
 _PAY_CUT = re.compile(r"düştü|kesildi|azal|\bcut\b|fell|dropped|reduced|gekürzt|gesunken|bajó|bajaron|recort|baissé|réduit|caiu|reduz|انخفض|خُفض", re.I)
 _NOW = re.compile(r"şimdi|şu an|bugün|artık|\bnow\b|today|jetzt|heute|ahora|hoy|maintenant|aujourd|agora|hoje|الآن|اليوم", re.I)
 _PAST = re.compile(r"önce|geçen|eskiden|before|\bago\b|used to|last year|früher|vorher|letzt|antes|\bhace\b|pasado|avant|il y a|dernier|atrás|passado|قبل|سابق", re.I)
-_AMOUNT = re.compile(r"(?<![\w.,])[$€£₺]?(\d[\d.,]*)\s*(bin\b|k\b|mil\b|mille\b|thousand|tausend|ألف|آلاف)?", re.I)
+_AMOUNT = re.compile(r"(?<![\w.,])[$€£₺]?(\d[\d.,]*)\s*(?:(bin(?!dir[ie])(?:['’]?[a-zçğıöşü]{1,8})?\b|k\b|mil\b|mille\b|thousand|tausend|ألف|آلاف)|(milyon\w*|million\w*|mill[oó]n\w*|milh(?:ão|ões)|مليون))?", re.I)
+_EARN = re.compile(r"alıyor(?:um|dum|duk|uz)\b|kazanıyor(?:um|dum|duk|uz)\b|\bi (?:earn(?:ed)?|made|make|was (?:earning|making|paid)|used to (?:earn|make|get))\b|verdien(?:e|te|t)\b|\b(?:gano|ganaba|cobro|cobraba)\b|\bje (?:gagne|gagnais|touche|touchais)\b|\b(?:eu )?(?:ganho|ganhava)\b|أتقاضى|أكسب", re.I)
+_YEARLIKE = re.compile(r"(?:19|20)\d\d")
 KNOWN = [
     (re.compile(r"bitcoin|\bbtc\b|بيتكوين", re.I), "BTC-USD"), (re.compile(r"ethereum|\beth\b", re.I), "ETH-USD"), (re.compile(r"s&p ?500|\bsp ?500\b|\bspx\b", re.I), "^GSPC"), (re.compile(r"nasdaq", re.I), "^IXIC"),
     (re.compile(r"\bbist\b(?: ?100)?|borsa istanbul", re.I), "XU100.IS"), (re.compile(r"(?<!M)\bdax\b", re.I), "^GDAXI"), (re.compile(r"nikkei", re.I), "^N225"), (re.compile(r"ftse", re.I), "^FTSE"),
@@ -167,6 +169,10 @@ def read_claim(text: str, region: str) -> dict:
     if _PAY.search(t) and out["kind"] == "return" and not re.search(r"garanti|guarant", t, re.I):
         return _salary(t, out, pct)
     out["symbols"] = _symbols(t, region)
+    if out["kind"] == "return" and all(x.endswith("=X") for x in out["symbols"]) and not out["sure"] and _EARN.search(t) and (_NOW.search(t) or _PAST.search(t)):
+        pay = _salary(t, {**out, "symbols": []}, pct)  # "I used to get 40,000, now 60,000": pay without the word
+        if pay["before"]:
+            return pay
     if out["kind"] == "strategy":
         if out["claimed"] is None and pct:
             out["claimed"] = 1 + pct[-1] / 100
@@ -185,17 +191,27 @@ def _salary(t: str, out: dict, pct: list[float]) -> dict:
     rest = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))", "", t)
     for rx in (_PCT, _SPAN):
         rest = rx.sub(lambda m: " " * len(m.group(0)), rest)
-    if out["since"]:
-        rest = re.sub(rf"\b{out['since']}\b", "    ", rest)
-    money = [(m.start(), _num(m.group(1)) * (1000 if m.group(2) else 1)) for m in _AMOUNT.finditer(rest)]
-    money = [x for x in money if x[1] >= 20][:2]
+    found = []
+    for m in _AMOUNT.finditer(rest):
+        raw = m.group(1).rstrip(".,")
+        found.append((m.start(), _num(m.group(1)) * (1000 if m.group(2) else 1e6 if m.group(3) else 1), bool(m.group(2) or m.group(3)), bool(_YEARLIKE.fullmatch(raw)) and not (m.group(2) or m.group(3))))
+    found = [x for x in found if x[1] >= 20]
+    years, plain = [x for x in found if x[3]], [x for x in found if not x[3]]
+    # "from 2000 to 2200" is money, "in 2020 I got 60,000" is not
+    if len(found) == 2 and years and not any(x[2] for x in plain) and not _SINCE_WORD.search(t) and 0.05 < found[1][1] / found[0][1] < 20:
+        plain, out["since"] = found, None
+    big = [x for x in plain if x[2]]
+    if len(big) == 1 and len(plain) == 2:  # "from 40 to 60 thousand"
+        plain = [(x[0], x[1] * 1000 if not x[2] and x[1] < 1000 <= big[0][1] < 1e6 else x[1], *x[2:]) for x in plain]
+    money = [x[:2] for x in (big if len(big) > 1 else plain)][:2]
     out.update(kind="salary", before=None, after=None, claimed=None, loss=False)
     if len(money) == 2:
         (at, a), (bt, b) = money
         now, past = _NOW.search(rest), _PAST.search(rest, at)
         if now and past and now.start() < bt and now.start() < past.start():
             a, b = b, a  # "now I get 45,000, last year it was 30,000"
-        out.update(before=a, after=b, claimed=round(b / a, 6))
+        if out["since"] or (out["months"] or 12) > 36 or 0.05 <= b / a <= 20:  # beyond that the numbers were misread: leave the form empty
+            out.update(before=a, after=b, claimed=round(b / a, 6))
     elif pct:
         out["claimed"] = round(1 + (-pct[0] if _PAY_CUT.search(t) else pct[0]) / 100, 6)
     if not out["since"] and not out["months"]:
