@@ -1,4 +1,4 @@
-"""INERTIA QUANT 4.0 - API server.
+"""INERTIA QUANT 5.0 - API server.
 
 Run:  uvicorn server:app --host 0.0.0.0 --port 8000
 Settings (all optional) are documented in .env.example.
@@ -19,7 +19,7 @@ from typing import Literal, Optional
 
 import httpx
 import pandas as pd
-from fastapi import FastAPI, Header, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -33,13 +33,13 @@ try:
 except ImportError:
     pass
 
-from engine import alerts, data, quant
+from engine import alerts, claims, daily, data, decisions, quant, track
 from engine.data import DataError, aligned_prices, clean_symbols
 from engine.store import store
-from rag_engine import qa_chain, sec_fetcher
-from rag_engine.parser_chunker import index_filing, load_index
+from rag_engine import compare, qa_chain, sec_fetcher
+from rag_engine.parser_chunker import drop_upload, index_filing, save_upload
 
-VERSION = "4.0.4"
+VERSION = "5.0.0"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("inertia")
 
@@ -53,11 +53,22 @@ async def alert_loop():
             log.exception("alert check failed")
 
 
+async def track_loop():
+    await asyncio.sleep(90)  # visitors first
+    while True:
+        try:
+            await asyncio.to_thread(track.log_today)
+        except Exception:
+            log.exception("signal log failed")
+        await asyncio.sleep(3600)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    task = asyncio.create_task(alert_loop())
+    tasks = [asyncio.create_task(alert_loop()), asyncio.create_task(track_loop())]
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(title="INERTIA QUANT", version=VERSION, lifespan=lifespan)
@@ -66,7 +77,7 @@ app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in os.getenv("
 
 # --------------------------------------------------------------------------- limits & errors
 _HITS: dict[str, deque] = defaultdict(deque)
-LIMITS = {"/api/sec-ai": 12, "/api/plan": 15, "/api/vault": 20, "/api/alerts": 30}
+LIMITS = {"/api/sec-ai": 12, "/api/report": 12, "/api/claim": 30, "/api/plan": 15, "/api/vault": 20, "/api/alerts": 30}
 
 
 # Railway reports the visitor in X-Real-IP. Other hosts: the last X-Forwarded-For hop, unless CLIENT_IP_HEADER names one.
@@ -85,7 +96,7 @@ def client_ip(req: Request) -> str:
 async def guard(req: Request, call_next):
     path = req.url.path
     if path.startswith("/api/") and req.method != "OPTIONS":
-        if int(req.headers.get("content-length") or 0) > 1_500_000:
+        if int(req.headers.get("content-length") or 0) > (4_000_000 if path == "/api/report" else 1_500_000):
             return JSONResponse({"code": "too_large", "detail": "Request too large."}, 413)
         group = next((g for g in LIMITS if path.startswith(g)), "/api")
         cap, now, q = LIMITS.get(group, 120), time.time(), _HITS[f"{client_ip(req)}|{group}"]
@@ -139,7 +150,7 @@ def base_ccy(c: Optional[str]) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- frontend
-STATIC = {"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript", "icon.svg": "image/svg+xml", "icon-192.png": "image/png", "icon-512.png": "image/png"}
+STATIC = {"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript", "icon.svg": "image/svg+xml", "inertia_client.py": "text/x-python; charset=utf-8", "icon-192.png": "image/png", "icon-512.png": "image/png"}
 
 
 @app.head("/", include_in_schema=False)
@@ -160,7 +171,7 @@ async def language(code: str):
 async def static_file(name: str):
     if name not in STATIC:
         return JSONResponse({"code": "not_found", "detail": "Not found."}, 404)
-    return FileResponse(ROOT / name, media_type=STATIC[name], headers={"Cache-Control": "no-cache" if name == "sw.js" else "public, max-age=86400"})
+    return FileResponse(ROOT / ("clients/" + name if name.endswith(".py") else name), media_type=STATIC[name], headers={"Cache-Control": "no-cache" if name == "sw.js" else "public, max-age=86400"})
 
 
 @app.head("/api/health", include_in_schema=False)
@@ -299,11 +310,9 @@ async def reality_lens(q: LensIn):
             fx = data.raw_closes([data.fx_symbol(base)], q.period).iloc[:, 0]
             px["USD_CASH"] = fx.reindex(px.index.union(fx.index)).ffill().bfill().reindex(px.index)
             alts["dollar"] = "USD_CASH"
-        cpi = data.annual_inflation(reg)
-        level, est = data.price_level(px.index, cpi, q.current_inflation)
-        out = quant.lens(px, w, alts, level, q.first, q.monthly)
-        years = {str(y): round(cpi.get(y, q.current_inflation if q.current_inflation is not None else cpi[max(cpi)] if cpi else 0), 1) for y in sorted(set(px.index.year))} if level is not None else {}
-        return {**out, "currency": base, "region": reg, "home_index": index, "info": info, "inflation_by_year": years, "inflation_estimated_years": est if level is not None else [], "inflation_last_official": max(cpi) if cpi else None}
+        cost = data.home_prices(px.index, reg, q.current_inflation)
+        out = quant.lens(px, w, alts, cost["level"], q.first, q.monthly)
+        return {**out, "currency": base, "region": reg, "home_index": index, "info": info, "inflation_by_year": cost["by_year"], "inflation_estimated_years": cost["estimated"], "inflation_source": cost["source"], "inflation_until": cost["until"]}
 
     return await run(work)
 
@@ -391,6 +400,137 @@ async def evaluate(q: PortfolioIn):
     return await run(work)
 
 
+# --------------------------------------------------------------------------- claim checker
+class ClaimText(BaseModel):
+    text: str = Field(min_length=4, max_length=500)
+    region: str = "US"
+
+
+@app.post("/api/claim/read")
+async def claim_read(q: ClaimText):
+    """Turns a sentence into a form the reader can correct. No verdict here."""
+    region = q.region.upper() if q.region.upper() in data.REGIONS else "US"
+
+    def work():
+        base = claims.read_claim(q.text, region)
+        clear = base["kind"] == "promise" and base["rate"] or base["symbols"] and (base["kind"] == "strategy" or base["kind"] == "compare" and len(base["symbols"]) > 1 or base["claimed"] and (base["months"] or base["since"]))
+        reader = "rules"
+        if not clear and qa_chain.model_ready():
+            try:
+                text, _ = qa_chain.gemini(claims.READ_SYSTEM.format(region=region), q.text, claims.READ_SCHEMA)
+                base, reader = claims.from_model(json.loads(text), base), "model"
+            except (qa_chain.ModelError, json.JSONDecodeError, AttributeError):
+                pass
+        if base["kind"] == "strategy" and not base["symbols"]:
+            base["symbols"] = [data.REGIONS[region][2]]
+        return {**base, "reader": reader}
+
+    return await run(work)
+
+
+class ClaimIn(BaseModel):
+    kind: Literal["return", "compare", "promise", "strategy"]
+    symbols: list[str] = Field(default_factory=list, max_length=2)
+    claimed: Optional[float] = Field(None, gt=0, le=1e7)
+    months: Optional[float] = Field(None, gt=0, le=480)
+    since: Optional[int] = Field(None, ge=1980, le=2100)
+    rate: Optional[float] = Field(None, gt=0, le=1000)
+    freq: Literal["day", "week", "month", "year"] = "month"
+    sure: bool = False
+    rule: Literal["rsi", "ma", "dip"] = "rsi"
+    params: dict[str, float] = Field(default_factory=dict)
+    region: str = "US"
+    base: Optional[str] = None
+
+
+@app.post("/api/claim/check")
+async def claim_check(q: ClaimIn):
+    region = q.region.upper() if q.region.upper() in data.REGIONS else "US"
+    base = base_ccy(q.base) or data.REGIONS[region][0]
+
+    def work():
+        if q.kind == "promise":
+            if not q.rate:
+                raise DataError("claim_open", "The promised rate is missing.", 400)
+            return claims.check_promise(q.rate, q.freq, q.sure, region, base)
+        syms = clean_symbols(q.symbols, 2)
+        if q.kind == "strategy":
+            p = {"rsi": {"buy": 30, "sell": 70}, "ma": {"fast": 50, "slow": 200}, "dip": {"drop": 10}}[q.rule]
+            p.update({k: v for k, v in q.params.items() if k in p})
+            if q.rule == "dip" and not 1 <= p["drop"] <= 80:
+                raise DataError("bad_rule", "Choose a fall between 1% and 80%.", 400)
+            return claims.check_strategy(syms[0], q.rule, p, q.claimed, q.months, q.since)
+        if q.kind == "compare":
+            if len(syms) < 2:
+                raise DataError("need_two", "Two different assets are needed.", 400)
+            return claims.check_compare(syms[0], syms[1], q.months, q.since, region, base)
+        if not q.claimed:
+            raise DataError("claim_open", "The claimed gain is missing.", 400)
+        return claims.check_return(syms[0], q.claimed, q.months, q.since, region, base)
+
+    return await run(work)
+
+
+# --------------------------------------------------------------------------- chart of the day, decisions, own inflation, track record
+@app.get("/api/daily")
+async def daily_get(d: Optional[str] = None):
+    return await run(daily.puzzle, d)
+
+
+class GameIn(BaseModel):
+    d: str
+    holds: list[int] = Field(max_length=40)
+
+
+@app.post("/api/daily/finish")
+async def daily_finish(q: GameIn):
+    return await run(daily.finish, q.d, q.holds)
+
+
+class DecisionIn(BaseModel):
+    id: str = Field(max_length=40)
+    symbol: str = Field(max_length=20)
+    date: str = Field(pattern=r"^\d{4}-\d\d-\d\d$")
+    kind: Literal["buy", "sell", "pass"]
+    months: int = Field(6, ge=1, le=60)
+
+
+class DecisionsIn(BaseModel):
+    items: list[DecisionIn] = Field(min_length=1, max_length=200)
+    region: str = "US"
+    base: Optional[str] = None
+
+
+@app.post("/api/decisions/evaluate")
+async def decisions_evaluate(q: DecisionsIn):
+    region = q.region.upper() if q.region.upper() in data.REGIONS else "US"
+
+    def work():
+        items = []
+        for i in q.items:
+            try:
+                if pd.Timestamp(i.date) < pd.Timestamp("1990-01-01"):
+                    raise ValueError
+            except ValueError as e:
+                raise DataError("bad_day", "Unknown day.", 400) from e
+            items.append({"id": i.id, "symbol": clean_symbols([i.symbol])[0], "date": i.date, "kind": i.kind, "months": i.months})
+        if len({i["symbol"] for i in items}) > 40:
+            raise DataError("too_many_symbols", "At most 40 symbols per request.", 400, limit=40)
+        return decisions.evaluate(items, region, base_ccy(q.base) or data.REGIONS[region][0])
+
+    return await run(work)
+
+
+@app.get("/api/inflation")
+async def inflation(region: str = "US"):
+    return await run(data.category_inflation, region.upper() if region.upper() in data.REGIONS else "US")
+
+
+@app.get("/api/track")
+async def track_record():
+    return await run(track.report)
+
+
 # --------------------------------------------------------------------------- filings
 class AskIn(BaseModel):
     ticker: str = Field(max_length=12)
@@ -416,6 +556,45 @@ async def ingest(ticker: str):
 @app.post("/api/sec-ai/ask")
 async def ask(q: AskIn):
     return await run(qa_chain.ask_sec_filing, q.question, q.ticker, q.top_k, q.lang)
+
+
+@app.get("/api/sec-ai/compare/{ticker}")
+async def filing_compare(ticker: str, lang: str = Query("en", pattern="^[a-z]{2}$")):
+    return await run(compare.compare_reports, ticker[:12], lang)
+
+
+class ReportIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=1, max_length=3_500_000)
+
+
+class ReportAsk(BaseModel):
+    id: str = Field(pattern="^[a-f0-9]{32}$")
+    question: str = Field(min_length=3, max_length=600)
+    top_k: int = Field(6, ge=1, le=12)
+    lang: str = Field("en", pattern="^[a-z]{2}$")
+
+
+@app.post("/api/report")
+async def report_add(q: ReportIn):
+    """Text of a report the reader opened in the browser. Deleted after a day."""
+    try:
+        return await run(save_upload, q.name, q.text)
+    except ValueError as e:
+        raise DataError("empty_report", "No readable text was found in this file.", 422) from e
+
+
+@app.post("/api/report/ask")
+async def report_ask(q: ReportAsk):
+    r = await run(qa_chain.ask_upload, q.id, q.question, q.top_k, q.lang)
+    if r is None:
+        raise DataError("report_gone", "This report is no longer stored; open the file again.", 404)
+    return r
+
+
+@app.delete("/api/report/{rid}")
+async def report_delete(rid: str):
+    return {"deleted": await run(drop_upload, rid)}
 
 
 # --------------------------------------------------------------------------- plain-language questions -> tool settings

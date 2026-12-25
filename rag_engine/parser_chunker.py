@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import secrets
 import threading
+import time
 import unicodedata
 from collections import Counter, OrderedDict
 
@@ -148,10 +150,15 @@ def expand_query(question: str) -> str:
     return question + " " + " ".join(dict.fromkeys(hits))
 
 
+def tokens_any(text: str) -> list[str]:
+    """For reports in any language: accents folded, long words cut to a stem of six letters."""
+    return [w[:6] if w[0].isalpha() else w for w in re.findall(r"[^\W\d_]+|\d+(?:[.,]\d+)*", fold(text)) if len(w) > 2 or w[0].isdigit()]
+
+
 class Index:
-    def __init__(self, meta: dict, chunks: list[dict]):
-        self.meta, self.chunks = meta, chunks
-        self.tf = [Counter(tokens(c["section"] + " " + c["text"])) for c in chunks]
+    def __init__(self, meta: dict, chunks: list[dict], split=tokens):
+        self.meta, self.chunks, self.split = meta, chunks, split
+        self.tf = [Counter(split(c["section"] + " " + c["text"])) for c in chunks]
         self.len = [sum(t.values()) for t in self.tf]
         self.avg = sum(self.len) / max(1, len(self.len))
         df = Counter(w for t in self.tf for w in t)
@@ -159,7 +166,7 @@ class Index:
         self.idf = {w: math.log(1 + (n - c + 0.5) / (c + 0.5)) for w, c in df.items()}
 
     def search(self, query: str, k: int) -> list[dict]:
-        q = Counter(tokens(query))
+        q = Counter(self.split(query))
         scored = []
         for i, tf in enumerate(self.tf):
             s = sum(self.idf[w] * tf[w] * 2.4 / (tf[w] + 1.4 * (0.25 + 0.75 * self.len[i] / self.avg)) for w in q if w in tf)
@@ -210,3 +217,68 @@ def load_index(ticker: str) -> Index | None:
 def index_filing_to_chroma(json_file_path: str) -> Index:  # name used by app.py
     with open(json_file_path, encoding="utf-8") as f:
         return index_filing(json.load(f))
+
+
+# --------------------------------------------------------------------------- reports supplied by the reader
+UPLOAD_HOURS, MAX_UPLOADS = 24, 60
+PAGE = "\u00a7\u00a7"  # the page puts "§§12" on its own line before the text of page 12
+
+
+def clean_upload(text: str) -> str:
+    """PDF text arrives in short lines; joins them into paragraphs and drops page furniture."""
+    lines = [re.sub(r"\s+", " ", x).strip() for x in text.replace("\x00", "").split("\n")]
+    seen = Counter(x for x in lines if 0 < len(x) < 90)
+    out: list[str] = []
+    for ln in lines:
+        if ln.startswith(PAGE):
+            out.append(ln)
+            continue
+        if not ln or re.fullmatch(r"[\d\s/.|-]{1,9}", ln) or (seen[ln] > 6 and not re.search(r"\d{2}", ln)):
+            continue
+        if out and not out[-1].startswith(PAGE) and len(out[-1]) < 1200 and re.search(r"[^\W\d_][,;]?$|-$", out[-1]) and re.match(r"[^\W\d_A-ZÇĞİÖŞÜ]", ln):
+            out[-1] = out[-1][:-1] + ln if out[-1].endswith("-") else f"{out[-1]} {ln}"
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
+
+def save_upload(name: str, text: str) -> dict:
+    """Keeps a report for a day under an unguessable id."""
+    body = clean_upload(text)
+    if len(re.sub(PAGE + r"\d+", "", body)) < 800:
+        raise ValueError("empty")
+    chunks, waiting = [], ""
+    for part in re.split(rf"(?m)^(?={PAGE}\d+$)", body):  # one page never shares a passage with the next, so page numbers are exact
+        m = re.match(PAGE + r"(\d+)\n?", part)
+        plain = (waiting + part[m.end() if m else 0 :]).strip()
+        if len(plain) < 160:  # a near-empty page goes with the following one
+            waiting = plain + "\n" if plain else ""
+            continue
+        waiting = ""
+        for c in chunk_report(plain, "upload"):
+            chunks.append({"id": len(chunks) + 1, "section": f"p. {m.group(1)}" if m else str(len(chunks) + 1), "text": c["text"]})
+    db, now, uid = store(), time.time(), secrets.token_hex(16)
+    db.run("DELETE FROM uploads WHERE created < ?", (now - UPLOAD_HOURS * 3600,))
+    old, _ = db.run("SELECT id FROM uploads ORDER BY created DESC")
+    for (x,) in old[MAX_UPLOADS - 1 :]:
+        db.run("DELETE FROM uploads WHERE id = ?", (x,))
+    db.run("INSERT INTO uploads (id, created, name, chunks) VALUES (?, ?, ?, ?)", (uid, now, name[:120], json.dumps(chunks, ensure_ascii=False)))
+    return {"id": uid, "name": name[:120], "passages": len(chunks), "characters": len(body), "hours": UPLOAD_HOURS}
+
+
+def load_upload(uid: str) -> Index | None:
+    key = "upload:" + uid
+    with _LOCK:
+        if key in _INDEXES and time.time() - _INDEXES[key].meta["created"] < UPLOAD_HOURS * 3600:
+            return _INDEXES[key]
+    rows, _ = store().run("SELECT created, name, chunks FROM uploads WHERE id = ? AND created > ?", (uid, time.time() - UPLOAD_HOURS * 3600))
+    if not rows:
+        return None
+    created, name, chunks = rows[0]
+    return _remember(Index({"ticker": key, "company_name": name, "form_type": "upload", "filing_date": "", "accession_no": "", "source_url": "", "created": created}, json.loads(chunks), tokens_any))
+
+
+def drop_upload(uid: str) -> bool:
+    with _LOCK:
+        _INDEXES.pop("upload:" + uid, None)
+    return store().run("DELETE FROM uploads WHERE id = ?", (uid,))[1] > 0

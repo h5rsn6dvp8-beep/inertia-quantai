@@ -15,6 +15,11 @@ SCHEMA = [
     "CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, owner TEXT NOT NULL, symbol TEXT NOT NULL, kind TEXT NOT NULL, level DOUBLE PRECISION NOT NULL, lang TEXT NOT NULL, push TEXT, created DOUBLE PRECISION NOT NULL, fired DOUBLE PRECISION, fired_value DOUBLE PRECISION)",
     "CREATE INDEX IF NOT EXISTS alerts_owner ON alerts (owner)",
     "CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, created DOUBLE PRECISION NOT NULL, name TEXT NOT NULL, chunks TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS daily_pick (d TEXT PRIMARY KEY, payload TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS daily_result (d TEXT NOT NULL, edge DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS daily_result_d ON daily_result (d)",
+    "CREATE TABLE IF NOT EXISTS track (d TEXT NOT NULL, symbol TEXT NOT NULL, signal TEXT NOT NULL, price DOUBLE PRECISION NOT NULL, logged DOUBLE PRECISION NOT NULL, PRIMARY KEY (d, symbol))",
 ]
 
 
@@ -67,6 +72,9 @@ class Store:
             return None
         self.run("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT (k) DO NOTHING", (k, make()))
         return self.setting(k)
+
+    def put(self, k: str, v: str) -> None:
+        self.run("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", (k, v))
 
 
 _store = None

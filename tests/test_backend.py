@@ -1,5 +1,6 @@
-import json, time
+import json, re, sys, time
 
+import fake_yfinance
 import fake_yfinance as yf
 import numpy as np
 import pandas as pd
@@ -132,7 +133,7 @@ def test_lens_known_answer():
 
 def test_lens_endpoint_marks_estimated_inflation(api):
     r = api.post("/api/lens", json={"weights": {"THYAO.IS": 1}, "region": "TR", "period": "3y", "first": 1000}).json()
-    assert r["currency"] == "TRY" and r["inflation_estimated_years"] == [2026] and r["inflation_last_official"] == 2025 and set(r["alternatives"]) == {"gold", "sp500", "home_index", "dollar"}
+    assert r["currency"] == "TRY" and r["inflation_estimated_years"] == [2026] and r["inflation_until"] == "2025" and r["inflation_source"] == "worldbank" and set(r["alternatives"]) == {"gold", "sp500", "home_index", "dollar"}
     assert api.post("/api/lens", json={"weights": {"THYAO.IS": 1}, "region": "TR", "period": "3y", "current_inflation": 10}).json()["inflation_by_year"]["2026"] == 10
 
 
@@ -298,3 +299,266 @@ def test_rate_limit_uses_the_configured_client_header(api, monkeypatch):
     monkeypatch.setitem(server.LIMITS, "/api/alerts", 1)
     ask = lambda ip: api.get("/api/alerts", headers={**OWNER, "x-real-ip": ip, "x-forwarded-for": "9.9.9.9"}).status_code
     assert ask("1.1.1.1") == 200 and ask("1.1.1.1") == 429 and ask("2.2.2.2") == 200
+
+
+# --------------------------------------------------------------------------- version 5
+def series(values, start="2015-01-01", freq="B"):
+    return pd.Series(np.asarray(values, dtype=float), pd.date_range(start, periods=len(values), freq=freq))
+
+
+@pytest.mark.parametrize("text,region,want", [
+    ("THYAO 3 yılda 5 kat kazandırdı", "TR", dict(kind="return", symbols=["THYAO.IS"], claimed=5.0, months=36)),
+    ("NVDA made 10x in 5 years", "US", dict(kind="return", symbols=["NVDA"], claimed=10.0, months=60)),
+    ("SAP hat sich in 3 Jahren verdoppelt", "DE", dict(kind="return", symbols=["SAP.DE"], claimed=2.0, months=36)),
+    ("NVDA subió un 400% en 2 años", "ES", dict(kind="return", symbols=["NVDA"], claimed=5.0, months=24)),
+    ("Bitcoin a multiplié par 8 en 3 ans", "FR", dict(kind="return", symbols=["BTC-USD"], claimed=8.0, months=36)),
+    ("Bitcoin 2020'den beri %900 arttı", "TR", dict(kind="return", symbols=["BTC-USD"], claimed=10.0, since=2020)),
+    ("Altın son 10 yılda borsayı yendi", "TR", dict(kind="compare", symbols=["GC=F", "XU100.IS"], months=120)),
+    ("Gold always beats stocks", "US", dict(kind="compare", symbols=["GC=F", "^GSPC"])),
+    ("Ayda %10 garanti kazanç", "TR", dict(kind="promise", rate=10.0, freq="month", sure=True)),
+    ("günde %2 kazandıran robot", "TR", dict(kind="promise", rate=2.0, freq="day")),
+    ("RSI 30 altında al 70 üstünde sat, NVDA 5 yılda %300 kazandırır", "TR", dict(kind="strategy", rule="rsi", symbols=["NVDA"], claimed=4.0, params={"buy": 30, "sell": 70})),
+    ("Golden cross 50/200 on AAPL works", "US", dict(kind="strategy", rule="ma", symbols=["AAPL"], params={"fast": 50, "slow": 200})),
+    ("الذهب ارتفع 80% في 3 سنوات", "SA", dict(kind="return", symbols=["GC=F"], claimed=1.8, months=36)),
+])
+def test_claims_are_read_in_many_languages(text, region, want):
+    from engine.claims import read_claim
+
+    got = read_claim(text, region)
+    assert {k: got[k] for k in want} == want
+
+
+def test_judge_uses_a_fair_scale():
+    from engine.claims import judge
+
+    assert judge(4.6, 5) == "true" and judge(2.0, 5) == "exaggerated" and judge(0.8, 5) == "false" and judge(9, 5) == "understated" and judge(1.09, 1.10) == "true" and judge(0.5, 0.52) == "true"
+
+
+def test_windows_match_a_slow_loop():
+    from engine.claims import _windows
+
+    s = series(np.exp(np.cumsum(np.random.default_rng(1).normal(0, 0.01, 700))))
+    w = _windows(s, 200)
+    for d in w.index[::37]:
+        assert w[d] == pytest.approx(s[: d + pd.Timedelta(days=200)].iloc[-1] / s[d])
+    assert (w.index[-1] + pd.Timedelta(days=200)) <= s.index[-1]
+
+
+def test_claim_check_return_agrees_with_prices(api):
+    r = api.post("/api/claim/check", json={"kind": "return", "symbols": ["THYAO.IS"], "claimed": 5, "months": 36, "region": "TR"}).json()
+    s = fake_yfinance._series("THYAO.IS", "max")
+    want = s.iloc[-1] / s[s.index >= pd.Timestamp(r["start"])].iloc[0]
+    assert r["actual"] == pytest.approx(want, rel=1e-3) and r["home"]["currency"] == "TRY" and r["windows"]["share"] <= 100 and r["series"]["claimed"][-1] == pytest.approx(5, rel=1e-3)
+    assert api.post("/api/claim/check", json={"kind": "return", "symbols": ["YOUNG"], "claimed": 5, "months": 60}).json()["code"] == "too_young"
+    assert api.post("/api/claim/check", json={"kind": "return", "symbols": ["NVDA"], "months": 60}).json()["code"] == "claim_open"
+
+
+def test_promise_arithmetic(api):
+    r = api.post("/api/claim/check", json={"kind": "promise", "rate": 10, "freq": "month", "sure": True, "region": "TR"}).json()
+    assert r["yearly_pct"] == pytest.approx((1.1**12 - 1) * 100, abs=0.1) and r["growth"]["5"] == pytest.approx(1.1**60, rel=1e-3) and r["verdict"] == "red_flag" and r["double_months"] == pytest.approx(7.3, abs=0.05)
+    assert api.post("/api/claim/check", json={"kind": "promise", "rate": 3, "freq": "year", "region": "US"}).json()["verdict"] == "plausible"
+    assert api.post("/api/claim/check", json={"kind": "promise", "rate": 900, "freq": "day", "region": "US"}).status_code == 200
+
+
+def test_strategy_positions_never_see_tomorrow():
+    from engine.claims import positions
+
+    s = series(np.exp(np.cumsum(np.random.default_rng(5).normal(0, 0.02, 600))))
+    for rule, p in (("rsi", {"buy": 35, "sell": 65}), ("ma", {"fast": 10, "slow": 40}), ("dip", {"drop": 8})):
+        full = positions(s, rule, p)
+        for cut in (150, 333, 512):
+            assert (positions(s.iloc[:cut], rule, p) == full[:cut]).all(), rule
+
+
+def test_luck_test_is_calibrated_and_finds_a_real_edge(monkeypatch):
+    """On noise about 5% of rules should look lucky at 5%; with a planted cycle the rule must win."""
+    from engine import claims
+
+    lucky = 0
+    for k in range(120):
+        s = series(np.exp(np.cumsum(np.random.default_rng(k).normal(0.0002, 0.015, 1500))))
+        monkeypatch.setattr(claims, "_history", lambda *a, s=s, **q: (s.to_frame("X"), {}))
+        lucky += claims.check_strategy("X", "ma", {"fast": 10, "slow": 30}, None, None, None, cost_bps=0)["luck_pct"] <= 5
+    assert lucky / 120 < 0.13
+    rng = np.random.default_rng(1)  # rising and falling spells of random length: a trend rule has a true edge here
+    drift = np.concatenate([np.full(rng.integers(30, 140), 0.004 * (1 if i % 2 else -1)) for i in range(40)])[:2500]
+    s = series(np.exp(np.cumsum(drift + rng.normal(0, 0.006, len(drift)))))
+    monkeypatch.setattr(claims, "_history", lambda *a, **q: (s.to_frame("X"), {}))
+    r = claims.check_strategy("X", "ma", {"fast": 5, "slow": 25}, None, None, None)
+    assert r["verdict"] == "edge" and r["luck_pct"] < 1
+
+
+def test_daily_chart_is_the_same_for_everyone_and_scored_on_the_server(api, monkeypatch):
+    from engine import daily
+
+    monkeypatch.setattr(daily, "POOL", ["NVDA", "THYAO.IS", "^GSPC"])
+    monkeypatch.setattr(daily, "parse_day", lambda d: __import__("datetime").date(2026, 12, 25))
+    monkeypatch.setattr(daily.dt, "date", daily.dt.date)
+    monkeypatch.setattr(daily, "_make", lambda d: {"symbol": "NVDA", "start": "2020-01-01", "end": "2020-07-01", "prices": [100.0] * 90 + [100 * 1.01 ** (i / 10) if i <= 60 else 100 * 1.01**6 * 0.98 ** ((i - 60) / 10) for i in range(121)]})
+    a, b = api.get("/api/daily").json(), api.get("/api/daily").json()
+    assert a == b and "symbol" not in a and len(a["prices"]) == a["shown"] + a["steps"] * a["step"] + 1
+    r = api.post("/api/daily/finish", json={"d": a["day"], "holds": [1] * 6 + [0] * 6}).json()
+    assert r["symbol"] == "NVDA" and r["right"] == [1] * 12 and r["mine_pct"] == pytest.approx((1.01**6 * 0.999**2 - 1) * 100, abs=0.06) and r["hold_pct"] == pytest.approx((1.01**6 * 0.98**6 - 1) * 100, abs=0.06) and r["better_than_pct"] is None
+    for _ in range(25):
+        api.post("/api/daily/finish", json={"d": a["day"], "holds": [1] * 12})
+    assert api.post("/api/daily/finish", json={"d": a["day"], "holds": [1] * 6 + [0] * 6}).json()["better_than_pct"] > 90
+    assert api.post("/api/daily/finish", json={"d": a["day"], "holds": [1] * 3}).json()["code"] == "bad_game"
+
+
+def test_daily_pick_is_deterministic():
+    import datetime as dt
+    from engine import daily
+
+    old = daily.POOL
+    try:
+        daily.POOL = ["NVDA", "THYAO.IS", "^GSPC", "GLD"]
+        d = next(dt.date(2027, 1, 1) + dt.timedelta(days=i) for i in range(60) if _ok(daily, dt.date(2027, 1, 1) + dt.timedelta(days=i)))
+        a = daily._make(d)
+        assert a == daily._make(d) and a["prices"][daily.SHOWN] == 100 and len(a["prices"]) == 211
+    finally:
+        daily.POOL = old
+
+
+def _ok(daily, d):
+    from engine.data import DataError
+
+    try:
+        return bool(daily._make(d))
+    except DataError:
+        return False
+
+
+def test_signal_series_equals_the_screener_every_day():
+    from engine import quant, track
+
+    s = fake_yfinance._series("THYAO.IS", "2y")
+    whole = track.signal_series(s)
+    for i in range(60, len(s), 23):
+        assert whole.iloc[i] == quant.screen_row("X", s.iloc[: i + 1])["signal"]
+
+
+def test_track_record_logs_once_and_never_edits(monkeypatch):
+    from engine import store, track
+
+    monkeypatch.setattr(track, "UNIVERSE", {"THYAO.IS": "XU100.IS", "NVDA": "^GSPC"})
+    monkeypatch.setattr(pd.Timestamp, "now", classmethod(lambda c, tz=None: pd.Timestamp("2026-12-22", tz=tz)))
+    assert track.log_today() == 2 and track.log_today() == 0
+    store._store.put("track_run", "0")
+    before = store._store.run("SELECT * FROM track ORDER BY symbol")[0]
+    assert track.log_today() == 0 and store._store.run("SELECT * FROM track ORDER BY symbol")[0] == before
+    r = track.report()
+    assert r["live"]["logged"] == 2 and "any_day" in r["history"]["groups"] and r["history"]["symbols"] == 2
+
+
+def test_track_history_finds_no_edge_in_noise(monkeypatch):
+    from engine import track
+
+    monkeypatch.setattr(track, "UNIVERSE", {"THYAO.IS": "XU100.IS", "NVDA": "^GSPC", "AAPL": "^GSPC", "MSFT": "^GSPC", "SAP.DE": "^GDAXI"})
+    g = track.history()["groups"]
+    for k in track.SIGNALS:
+        assert g[k]["low"] < g[k]["mean"] < g[k]["high"]
+
+
+def test_decisions_are_measured_against_doing_nothing(api):
+    s = fake_yfinance._series("NVDA", "5y")
+    a = s.index[-400]
+    items = [{"id": "1", "symbol": "NVDA", "date": a.strftime("%Y-%m-%d"), "kind": k, "months": 6} for k in ("buy",)] + [{"id": "2", "symbol": "NVDA", "date": a.strftime("%Y-%m-%d"), "kind": "sell", "months": 6}, {"id": "3", "symbol": "NOPE", "date": "2026-01-05", "kind": "buy", "months": 3}, {"id": "4", "symbol": "NVDA", "date": s.index[-5].strftime("%Y-%m-%d"), "kind": "buy", "months": 6}]
+    r = api.post("/api/decisions/evaluate", json={"items": items, "region": "US"}).json()
+    rows = {x["id"]: x for x in r["rows"]}
+    end = s[: a + pd.DateOffset(months=6)].iloc[-1]
+    assert rows["1"]["effect_pct"] == pytest.approx((end / s[a] - 1) * 100, abs=0.02) and rows["2"]["effect_pct"] == -rows["1"]["effect_pct"] and rows["1"]["ripe"] and not rows["4"]["ripe"] and r["missing"] == ["3"]
+
+
+def test_inflation_by_category_and_monthly_index(api):
+    r = api.get("/api/inflation?region=DE").json()
+    assert r["source"] == "eurostat" and r["month"] == "2026-11" and r["rates"]["CP01"] == 31.0 and "TOTAL" not in r["rates"]
+    assert api.get("/api/inflation?region=TR").json()["source"] == "worldbank"
+    d = data.home_prices(pd.date_range("2021-06-30", "2026-11-30", freq="B"), "DE")
+    assert d["source"] == "eurostat" and d["estimated"] == [] and d["level"].iloc[-1] == pytest.approx(1.03 ** (65 / 12), rel=2e-3) and d["by_year"]["2024"] == pytest.approx(3.0, abs=0.05)
+
+
+def test_filing_comparison_finds_the_planted_change(api):
+    r = api.get("/api/sec-ai/compare/NVDA").json()
+    assert any("Export controls" in x["text"] for x in r["added"]) and any("pandemic" in x["text"] for x in r["removed"]) and not any("foundries" in x["text"] for x in r["added"] + r["removed"])
+    assert r["now"]["filing_date"] == "2026-02-25" and r["before"]["filing_date"] == "2025-02-26"
+    assert api.get("/api/sec-ai/compare/TKC").json()["code"] == "no_previous_report"
+
+
+def test_explanations_with_invented_figures_are_dropped():
+    import os
+    from rag_engine import compare
+
+    os.environ["GOOGLE_API_KEY"] = "x"
+    try:
+        items = [{"text": "We lost 12 suppliers in Asia during the year and may lose more."}, {"text": "Export rules may limit sales."}]
+        compare.explain(items, "tr", gemini_client({"notes": [{"n": 1, "note": "Şirket 40 tedarikçi kaybetti."}, {"n": 2, "note": "İhracat kuralları satışları sınırlayabilir."}, {"n": 9, "note": "x"}]}))
+        assert "note" not in items[0] and items[1]["note"].startswith("İhracat")
+    finally:
+        os.environ.pop("GOOGLE_API_KEY")
+
+
+TURKISH = "\n".join(f"\u00a7\u00a7{p}\nFAALİYET RAPORU 2025\n" + t for p, t in enumerate(["Şirketimiz yolcu taşımacılığı alanında hizmet\nvermektedir ve filosunu genişletmeyi planlamaktadır. " * 9, "Yolcu gelirleri 2025 yılında yüzde 18 artarak 612,4 milyar TL\nolarak gerçekleşmiştir. " + "Kargo tarafında talep güçlü seyretmiştir. " * 14, "Kur riski, döviz cinsi borçlar nedeniyle\nyakından izlenmektedir. " * 9], 1))
+
+
+def test_reader_supplied_report_in_turkish(api):
+    r = api.post("/api/report", json={"name": "rapor.pdf", "text": TURKISH}).json()
+    assert r["passages"] >= 1 and re.fullmatch("[a-f0-9]{32}", r["id"])
+    a = api.post("/api/report/ask", json={"id": r["id"], "question": "Yolcu geliri ne kadar oldu?", "lang": "tr"}).json()
+    assert a["mode"] == "passages" and any("612,4 milyar TL olarak" in s["snippet"] for s in a["sources"]) and next(s for s in a["sources"] if "612,4" in s["snippet"])["section"] == "p. 2" and a["source_url"] == ""
+    assert api.delete(f"/api/report/{r['id']}").json()["deleted"] and api.post("/api/report/ask", json={"id": r["id"], "question": "Yolcu geliri?"}).json()["code"] == "report_gone"
+    assert api.post("/api/report", json={"name": "scan.pdf", "text": "x"}).json()["code"] == "empty_report"
+
+
+def test_uploaded_report_answers_are_verified():
+    import os
+    from rag_engine import parser_chunker, qa_chain
+
+    uid = parser_chunker.save_upload("r", TURKISH)["id"]
+    os.environ["GOOGLE_API_KEY"] = "x"
+    try:
+        good = {"found": True, "answer": "Yolcu gelirleri 612,4 milyar TL oldu [1].", "quotes": [{"passage": 1, "text": "Yolcu gelirleri 2025 yılında yüzde 18 artarak 612,4 milyar TL olarak gerçekleşmiştir."}]}
+        bad = {**good, "answer": "Yolcu gelirleri 712,4 milyar TL oldu [1]."}
+        assert qa_chain.ask_upload(uid, "Yolcu geliri?", 6, "tr", gemini_client("yolcu geliri", good))["status"] == "verified"
+        assert qa_chain.ask_upload(uid, "Yolcu geliri?", 6, "tr", gemini_client("yolcu geliri", bad))["unsupported_numbers"] == ["712,4"]
+    finally:
+        os.environ.pop("GOOGLE_API_KEY")
+
+
+def test_python_client_against_the_real_app(api, monkeypatch):
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent.parent / "clients"))
+    from inertia_client import Inertia, InertiaError
+
+    iq = Inertia("http://x", region="TR")
+    iq._http = api
+    assert iq.prices("THYAO.IS", "1y").iloc[-1] > 0 and "rsi" in iq.signals(["NVDA"]) and iq.check_claim("THYAO 3 yılda 5 kat kazandırdı")["kind"] == "return" and len(iq.curve(iq.lens({"NVDA": 1}))) > 10
+    with pytest.raises(InertiaError):
+        iq.prices("NOPE")
+    assert api.get("/inertia_client.py").status_code == 200
+
+
+def test_first_signals_show_up_without_waiting_for_the_cache(api):
+    from engine import track
+    from engine.store import store
+    store().run("DELETE FROM track")
+    store().put("track_run", "0")
+    data.CACHE.drop("track_live")
+    assert track.live()["days"] == 0
+    assert track.log_today() > 0
+    assert track.live()["days"] >= 1
+
+
+def test_comparison_without_model_sentences_is_not_kept(api, monkeypatch):
+    from rag_engine import compare
+    calls = []
+    monkeypatch.setenv("GOOGLE_API_KEY", "x")
+    data.CACHE.drop(("diff", "NVDA", "fr"))
+
+    def broken(*a, **k):
+        calls.append(1)
+        raise compare.ModelError("busy")
+    monkeypatch.setattr(compare, "gemini", broken)
+    assert compare.compare_reports("NVDA", "fr")["explained"] is False
+    n = len(calls)
+    monkeypatch.setattr(compare, "gemini", lambda *a, **k: ('{"notes":[{"n":1,"note":"Une phrase."}]}', {}))
+    assert n and compare.compare_reports("NVDA", "fr")["explained"] is True
+    data.CACHE.drop(("diff", "NVDA", "fr"))
