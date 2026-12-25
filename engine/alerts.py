@@ -101,7 +101,7 @@ def vapid_public() -> str:
     return base64.urlsafe_b64encode(pub).rstrip(b"=").decode()
 
 
-def send_push(sub_json: str, title: str, body: str) -> str:
+def send_push(sub_json: str, title: str, body: str, url: str = "/?tab=tab-alerts") -> str:
     """Returns 'sent', 'gone' (the browser revoked it) or 'failed'."""
     import os
 
@@ -109,7 +109,7 @@ def send_push(sub_json: str, title: str, body: str) -> str:
 
     contact = os.getenv("SEC_CONTACT_EMAIL") or "alerts@example.com"
     try:
-        webpush(json.loads(sub_json), json.dumps({"title": title, "body": body, "url": "/?tab=tab-alerts"}), vapid_private_key=vapid_private(), vapid_claims={"sub": f"mailto:{contact}"}, ttl=43200, timeout=10)
+        webpush(json.loads(sub_json), json.dumps({"title": title, "body": body, "url": url}), vapid_private_key=vapid_private(), vapid_claims={"sub": f"mailto:{contact}"}, ttl=43200, timeout=10)
         return "sent"
     except WebPushException as e:
         code = getattr(e.response, "status_code", None)

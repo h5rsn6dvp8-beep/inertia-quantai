@@ -41,13 +41,13 @@ def model_ready() -> bool:
     return bool(os.getenv("GOOGLE_API_KEY"))
 
 
-def gemini(system: str, user: str, schema: dict | None = None, client: httpx.Client | None = None) -> tuple[str, dict]:
-    """One request with fallback to the second model. Returns (text, usage)."""
+def gemini(system: str, user: str, schema: dict | None = None, client: httpx.Client | None = None, image: tuple[str, str] | None = None) -> tuple[str, dict]:
+    """One request with fallback to the second model. Returns (text, usage). image: (mime type, base64)."""
     key, err = os.getenv("GOOGLE_API_KEY"), "no model configured"
     cfg = {"temperature": 0}
     if schema:
         cfg.update({"responseMimeType": "application/json", "responseSchema": schema})
-    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}], "generationConfig": cfg}
+    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}] + ([{"inline_data": {"mime_type": image[0], "data": image[1]}}] if image else [])}], "generationConfig": cfg}
     own = client or httpx.Client(timeout=45)
     try:
         for attempt in range(max(2, len(MODELS))):
