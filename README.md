@@ -83,7 +83,7 @@ Tarayıcıda http://localhost:8000 aç. `.env` içindeki her ayar isteğe bağl�
 3. Servise bir **Volume** ekle, bağlama yolu `/data` olsun.
 4. **Variables** bölümüne `DATA_DIR=/data`, `GOOGLE_API_KEY` ve `SEC_CONTACT_EMAIL` ekle.
 5. **Settings > Networking** altında **Generate Domain** de.
-6. `https://adresin/api/health` içinde `"version":"5.2.1"` yazmalı.
+6. `https://adresin/api/health` içinde `"version":"5.2.2"` yazmalı.
 
 Volume takılıysa alarmlar ve eşitleme yedekleri yeniden başlatmada silinmez, `DATABASE_URL` gerekmez.
 
@@ -103,7 +103,7 @@ Volume takılıysa alarmlar ve eşitleme yedekleri yeniden başlatmada silinmez,
 | `CRON_KEY` | Sunucu uyurken alarmların çalışması | Alarmlar yalnızca sunucu uyanıkken çalışır |
 
 4. Sunucu uyurken de alarm istiyorsan `CRON_KEY` tanımla ve bir zamanlayıcıdan `/api/cron/alerts` adresini `X-Cron-Key` başlığıyla çağır. Railway'de gerekmez: bekleyen alarm varken sunucu fiyat sorduğu için uyanık kalır.
-5. `https://siten/api/health` adresine bak. `"version":"5.2.1"` görmelisin; görmüyorsan hâlâ eski sürüm çalışıyordur.
+5. `https://siten/api/health` adresine bak. `"version":"5.2.2"` görmelisin; görmüyorsan hâlâ eski sürüm çalışıyordur.
 
 Render'ın ücretsiz planında sunucu 15 dakika boş kalınca uyur ve diski silinir.
 

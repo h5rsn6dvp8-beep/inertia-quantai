@@ -39,7 +39,7 @@ from engine.store import store
 from rag_engine import compare, qa_chain, sec_fetcher
 from rag_engine.parser_chunker import drop_upload, index_filing, save_upload
 
-VERSION = "5.2.1"
+VERSION = "5.2.2"
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("inertia")
 

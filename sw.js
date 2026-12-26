@@ -1,5 +1,5 @@
 /* Offline shell and push notifications. Prices and API answers are never cached here. */
-const CACHE = "iq-v5.2.1";
+const CACHE = "iq-v5.2.2";
 const SHELL = ["./", "manifest.webmanifest", "icon-192.png"];
 self.addEventListener("install", e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== CACHE && x !== "iq-shared").map(x => caches.delete(x)))).then(() => self.clients.claim())));
