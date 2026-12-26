@@ -8,16 +8,20 @@ Rules this module enforces everywhere:
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable, Optional
 
 import httpx
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+log = logging.getLogger("inertia.data")
 
 
 class DataError(Exception):
@@ -273,6 +277,34 @@ REGIONS = {
 OUNCE = 31.1034768
 
 
+def quote(sym: str) -> Optional[dict]:
+    """The latest traded price with its own time. Yahoo leaves the newest daily close empty for hours or days
+    (currencies at weekends and holidays), while the same reply already carries the last price."""
+    hit = CACHE.get(("quote", sym), 45)
+    if hit is not None:
+        return hit or None
+    out: dict = {}
+    try:
+        with _YF_SLOTS:
+            m = yf.Ticker(sym).get_history_metadata()
+        price, at, move = m["regularMarketPrice"], m["regularMarketTime"], m.get("regularMarketChangePercent")
+        at = pd.Timestamp(at, unit="s", tz="UTC") if isinstance(at, (int, float)) else pd.Timestamp(at)
+        if price and float(price) > 0:
+            out = {"price": float(price), "at": at, "change": float(move) if move is not None and np.isfinite(float(move)) else None}
+    except Exception as e:
+        log.info("no quote for %s: %s", sym, type(e).__name__)
+    return CACHE.set(("quote", sym), out) or None
+
+
+def trading_day(at: pd.Timestamp, category: str) -> str:
+    """Currencies and commodities do not trade from Friday night to Sunday night (UTC): such a price is Friday's."""
+    if category in ("fx", "metal", "energy"):
+        u = at.tz_convert("UTC")
+        if u.weekday() == 5 or (u.weekday() == 6 and u.hour < 21):
+            return (u - pd.Timedelta(days=u.weekday() - 4)).strftime("%Y-%m-%d")
+    return at.strftime("%Y-%m-%d")
+
+
 def live_markets(region: str = "TR", force: bool = False) -> dict:
     region = region if region in REGIONS else "US"
     ccy, _, index, _ = REGIONS[region]
@@ -291,14 +323,26 @@ def live_markets(region: str = "TR", force: bool = False) -> dict:
     if index != "^GSPC":
         specs.append((index, "HOME_INDEX", "index"))
     specs += [("^GSPC", "SP500", "index"), ("GC=F", "GOLD_OZ", "metal"), ("CL=F", "OIL", "energy"), ("BTC-USD", "BITCOIN", "crypto"), ("^VIX", "VIX", "vol")]
-    raw = raw_closes([s[0] for s in specs], "5d")
     last, chg, day = {}, {}, {}
+    with ThreadPoolExecutor(3) as pool:
+        quotes = dict(zip([s[0] for s in specs], pool.map(quote, [s[0] for s in specs])))
+    try:
+        raw = raw_closes([s[0] for s in specs], "5d") if any(not q or q["change"] is None for q in quotes.values()) else pd.DataFrame()
+    except DataError:
+        if not any(quotes.values()):
+            raise
+        raw = pd.DataFrame()
     for sym, _, _ in specs:
         if sym in raw.columns:
             s = raw[sym].dropna()  # each market is compared with its own previous session
             last[sym] = float(s.iloc[-1])
             chg[sym] = float((s.iloc[-1] / s.iloc[-2] - 1) * 100) if len(s) > 1 else None
             day[sym] = s.index[-1].strftime("%Y-%m-%d")
+    for sym, _, cat in specs:
+        q = quotes[sym]
+        if q and trading_day(q["at"], cat) >= day.get(sym, "") or q and cat in ("fx", "metal", "energy"):
+            last[sym], day[sym] = q["price"], trading_day(q["at"], cat)
+            chg[sym] = q["change"] if q["change"] is not None else chg.get(sym)
     rnd = lambda v: round(v, 4 if v < 20 else 2)
     out = [
         {"symbol": s, "key": k, "category": c, "currency": symbol_currency(s) if c != "index" else "", "price": rnd(last[s]), "change_pct": None if chg[s] is None else round(chg[s], 2), "date": day[s]}
@@ -314,7 +358,7 @@ def live_markets(region: str = "TR", force: bool = False) -> dict:
     regime = None if vix is None else "calm" if vix < 16 else "elevated" if vix < 24 else "stress"
     return CACHE.set(key, {
         "region": region, "currency": ccy, "vix": None if vix is None else round(vix, 2), "regime": regime, "fred_10y2y": fred_10y2y(),
-        "updated": time.time(), "timestamp": time.strftime("%H:%M:%S UTC", time.gmtime()), "missing": [s[0] for s in specs if s[0] not in last], "markets": out,
+        "updated": time.time(), "weekend": any(m["category"] == "fx" for m in out) and trading_day(pd.Timestamp.now(tz="UTC"), "fx") != time.strftime("%Y-%m-%d", time.gmtime()), "timestamp": time.strftime("%H:%M:%S UTC", time.gmtime()), "missing": [s[0] for s in specs if s[0] not in last], "markets": out,
     })
 
 

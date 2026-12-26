@@ -913,3 +913,26 @@ def test_misread_pay_amounts_leave_the_form_empty():
     from engine.claims import read_claim
     r = read_claim("Maaşım geçen yıl 40 liraydı şimdi 60000", "TR")
     assert r["claimed"] is None and r["before"] is None
+
+
+def _quotes(monkeypatch, table):
+    class T(yf.Ticker):
+        def get_history_metadata(self):
+            return table[self.s]
+    monkeypatch.setattr(yf, "Ticker", T)
+
+
+def test_ticker_uses_the_last_price_when_the_daily_close_is_empty(api, monkeypatch):
+    # What Yahoo really sent on Saturday 26 December 2026.
+    _quotes(monkeypatch, {"EURTRY=X": {"regularMarketPrice": 55.2169, "regularMarketTime": 1798237544, "regularMarketChangePercent": -0.0682},
+                          "TRY=X": {"regularMarketPrice": 51.6098, "regularMarketTime": 1798259478, "regularMarketChangePercent": 0.0014}})
+    m = {x["symbol"]: x for x in api.get("/api/markets/live?region=TR&refresh=true").json()["markets"]}
+    assert m["EURTRY=X"]["price"] == 55.22 and m["EURTRY=X"]["date"] == "2026-12-25" and m["EURTRY=X"]["change_pct"] == -0.07
+    assert m["TRY=X"]["price"] == 51.61 and m["TRY=X"]["date"] == "2026-12-25"  # a Saturday tick is Friday's price
+    assert "^GSPC" in m  # no quote: the daily close still fills in
+
+
+def test_trading_day():
+    f = lambda t, c="fx": data.trading_day(pd.Timestamp(t, tz="UTC"), c)
+    assert f("2026-12-26 04:31") == f("2026-12-27 20:00") == "2026-12-25" and f("2026-12-27 22:00") == "2026-12-27" and f("2026-12-28 09:00") == "2026-12-28"
+    assert f("2026-12-26 04:31", "crypto") == "2026-12-26" and f("2026-12-27 10:00", "index") == "2026-12-27"
